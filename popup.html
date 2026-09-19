@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LeetSync</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon32.png" width="22" height="22" alt="">
+        <div>
+          <strong>LeetSync</strong>
+          <span>LeetCode → GitHub</span>
+        </div>
+      </div>
+      <button id="settingsButton" class="text-button" type="button">Settings</button>
+    </header>
+
+    <div id="notice" class="notice" role="status"></div>
+
+    <section id="dashboard" class="view">
+      <div class="hero">
+        <div>
+          <div class="kicker">Current streak</div>
+          <h1><span id="streak">0</span><small>days</small></h1>
+        </div>
+        <div id="syncState" class="pill">Auto-sync on</div>
+      </div>
+
+      <ol class="week" id="week" aria-label="Last 7 days"></ol>
+
+      <section class="split" aria-label="Difficulty mix">
+        <div class="meter" id="meter"></div>
+        <ul class="legend">
+          <li><i class="easy"></i>Easy <b id="easy">0</b></li>
+          <li><i class="medium"></i>Medium <b id="medium">0</b></li>
+          <li><i class="hard"></i>Hard <b id="hard">0</b></li>
+          <li class="total">Synced <b id="total">0</b></li>
+        </ul>
+      </section>
+
+      <article class="repo">
+        <div>
+          <small>Repository</small>
+          <strong id="repository">Not connected</strong>
+          <span id="branchLabel">main</span>
+        </div>
+        <button id="changeRepo" class="text-button" type="button">Change</button>
+      </article>
+
+      <p class="last-sync" id="lastSync"></p>
+      <div class="actions">
+        <button id="syncLatest" class="ghost" type="button">Sync last accepted</button>
+        <a id="openRepo" class="ghost-link" target="_blank" rel="noreferrer">Open on GitHub</a>
+      </div>
+    </section>
+
+    <section id="setup" class="view hidden">
+      <button id="backButton" class="text-button back" type="button">Back</button>
+      <h1 id="setupTitle">Connect GitHub</h1>
+      <p id="setupDescription">Accepted solutions sync in the background while you stay logged in to LeetCode in Chrome. The token never leaves this browser.</p>
+
+      <form id="settingsForm">
+        <label for="token">GitHub token</label>
+        <div class="token-row">
+          <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" required>
+          <button id="toggleToken" class="text-button" type="button">Show</button>
+        </div>
+        <p class="hint">Fine-grained token with Contents: Read and write on one repository.</p>
+
+        <label for="repositoryInput">Repository</label>
+        <input id="repositoryInput" spellcheck="false" placeholder="username/solutions" required>
+        <p class="hint">Paste <code>owner/repo</code> or a GitHub URL.</p>
+
+        <details id="advanced">
+          <summary>Advanced</summary>
+          <label for="branch">Branch</label>
+          <input id="branch" placeholder="main">
+          <label for="pathTemplate">File path</label>
+          <input id="pathTemplate" placeholder="{num}-{slug}.{ext}">
+          <p class="hint">Placeholders: <code>{num}</code> <code>{slug}</code> <code>{title}</code> <code>{difficulty}</code> <code>{lang}</code> <code>{ext}</code></p>
+          <label class="check"><input id="syncOnlyAccepted" type="checkbox"> Only sync accepted submissions</label>
+        </details>
+
+        <button class="primary" type="submit" id="saveButton">Save and connect</button>
+      </form>
+      <button id="test" class="secondary" type="button">Test connection</button>
+      <a class="token-link" target="_blank" rel="noreferrer" href="https://github.com/settings/personal-access-tokens">Create a token on GitHub</a>
+    </section>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
