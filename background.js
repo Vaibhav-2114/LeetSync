@@ -1,0 +1,514 @@
+const DEFAULTS = {
+  token: "",
+  owner: "",
+  repo: "",
+  branch: "main",
+  pathTemplate: "{num}-{slug}.{ext}",
+  syncOnlyAccepted: true,
+  stats: { total: 0, easy: 0, medium: 0, hard: 0, days: [], streak: 0 },
+  lastSync: null,
+  syncedIds: [],
+  pollSeeded: false,
+  seedIds: []
+};
+
+const OLD_PATH = "solutions/{slug}/{slug}.{ext}";
+let syncLock = Promise.resolve();
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const current = await chrome.storage.local.get(null);
+  if (!current.pathTemplate || current.pathTemplate === OLD_PATH) current.pathTemplate = DEFAULTS.pathTemplate;
+  await chrome.storage.local.set({ ...DEFAULTS, ...current });
+  await startPolling();
+});
+
+chrome.runtime.onStartup.addListener(startPolling);
+startPolling();
+
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === "leetsync-poll") pollAcceptedSubmissions();
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    try {
+      if (message.type === "getSettings") {
+        sendResponse(await loadSettings());
+        return;
+      }
+      if (message.type === "saveSettings") {
+        const settings = normalizeSettings(message.settings);
+        const connection = await testConnection(settings);
+        if (!connection.ok) {
+          sendResponse(connection);
+          return;
+        }
+        const previous = await loadSettings();
+        const destinationChanged = hasDestinationChanged(previous, settings);
+        await chrome.storage.local.set(settings);
+        if (destinationChanged) {
+          await chrome.storage.local.set({
+            stats: DEFAULTS.stats,
+            lastSync: null,
+            syncedIds: [],
+            pollSeeded: false,
+            seedIds: []
+          });
+        }
+        sendResponse({ ok: true, message: connection.message, settings: await loadSettings() });
+        pollAcceptedSubmissions();
+        return;
+      }
+      if (message.type === "testConnection") {
+        sendResponse(await testConnection(normalizeSettings(message.settings || await loadSettings())));
+        return;
+      }
+      if (message.type === "syncSolution") {
+        sendResponse(await queuedSync(message.solution));
+        return;
+      }
+      if (message.type === "syncLatest") {
+        sendResponse(await syncLatestAccepted());
+        return;
+      }
+      sendResponse({ ok: false, error: "Unknown message" });
+    } catch (error) {
+      console.error("LeetSync:", error);
+      sendResponse({ ok: false, error: error.message || "Something went wrong" });
+    }
+  })();
+  return true;
+});
+
+async function startPolling() {
+  await chrome.alarms.create("leetsync-poll", { periodInMinutes: 1 });
+  pollAcceptedSubmissions();
+}
+
+function queuedSync(solution) {
+  const run = syncLock.then(() => syncSolution(solution), () => syncSolution(solution));
+  syncLock = run.catch(() => {});
+  return run;
+}
+
+async function loadSettings() {
+  const stored = await chrome.storage.local.get(null);
+  if (!stored.pathTemplate || stored.pathTemplate === OLD_PATH) {
+    stored.pathTemplate = DEFAULTS.pathTemplate;
+    await chrome.storage.local.set({ pathTemplate: stored.pathTemplate });
+  }
+  return { ...DEFAULTS, ...stored, stats: { ...DEFAULTS.stats, ...(stored.stats || {}) } };
+}
+
+function normalizeSettings(input = {}) {
+  const merged = { ...DEFAULTS, ...input };
+  const target = repositoryParts(merged);
+  if (target) {
+    merged.owner = target.owner;
+    merged.repo = target.repo;
+  }
+  merged.token = String(merged.token || "").trim();
+  merged.branch = String(merged.branch || "main").trim() || "main";
+  let pathTemplate = String(merged.pathTemplate || DEFAULTS.pathTemplate).trim() || DEFAULTS.pathTemplate;
+  if (pathTemplate === OLD_PATH) pathTemplate = DEFAULTS.pathTemplate;
+  merged.syncOnlyAccepted = merged.syncOnlyAccepted !== false;
+  return {
+    token: merged.token,
+    owner: merged.owner,
+    repo: merged.repo,
+    branch: merged.branch,
+    pathTemplate,
+    syncOnlyAccepted: merged.syncOnlyAccepted
+  };
+}
+
+function hasDestinationChanged(previous, next) {
+  const oldTarget = repositoryParts(previous);
+  const newTarget = repositoryParts(next);
+  return !oldTarget || !newTarget
+    || oldTarget.owner.toLowerCase() !== newTarget.owner.toLowerCase()
+    || oldTarget.repo.toLowerCase() !== newTarget.repo.toLowerCase()
+    || previous.branch !== next.branch
+    || previous.pathTemplate !== next.pathTemplate;
+}
+
+async function githubFetch(url, options = {}, token) {
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+      ...(options.headers || {})
+    }
+  });
+  const text = await response.text();
+  let data;
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { message: text }; }
+  if (!response.ok) throw new Error(data.message || `GitHub returned ${response.status}`);
+  return data;
+}
+
+async function testConnection(settings) {
+  if (!String(settings.token || "").trim()) return { ok: false, error: "Add a GitHub token first." };
+  const target = repositoryParts(settings);
+  if (!target) return { ok: false, error: "Enter a repository as owner/name, for example octocat/solutions." };
+  try {
+    const repo = await githubFetch(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`, {}, settings.token.trim());
+    const branch = settings.branch || repo.default_branch || "main";
+    try {
+      await githubFetch(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/branches/${encodeURIComponent(branch)}`, {}, settings.token.trim());
+    } catch (error) {
+      if (/not found/i.test(error.message)) {
+        return { ok: false, error: `Connected to ${repo.full_name}, but branch "${branch}" was not found.` };
+      }
+      throw error;
+    }
+    return { ok: true, message: `Connected to ${repo.full_name} (${branch}).` };
+  } catch (error) {
+    if (/not found/i.test(error.message)) {
+      return { ok: false, error: "Repository not found, or this token does not have access to it." };
+    }
+    if (/bad credentials|unauthorized/i.test(error.message)) {
+      return { ok: false, error: "GitHub rejected this token. Check that it is copied correctly and has not expired." };
+    }
+    return { ok: false, error: error.message };
+  }
+}
+
+async function pollAcceptedSubmissions() {
+  const settings = await loadSettings();
+  if (!settings.token || !repositoryParts(settings)) return;
+  try {
+    const list = await listRecentSubmissions();
+    const ids = list.map(item => String(item.id || "")).filter(Boolean);
+    if (!settings.pollSeeded) {
+      await chrome.storage.local.set({ pollSeeded: true, seedIds: ids });
+      return;
+    }
+    const known = new Set([...(settings.syncedIds || []), ...(settings.seedIds || [])].map(String));
+    for (const item of list) {
+      const id = String(item.id || "");
+      if (!id || known.has(id) || (settings.syncOnlyAccepted && !isAccepted(item))) continue;
+      const solution = await submissionToSolution(item);
+      await queuedSync(solution);
+      known.add(id);
+    }
+  } catch (error) {
+    console.warn("LeetSync poll:", error.message);
+  }
+}
+
+async function syncLatestAccepted() {
+  const list = await listRecentSubmissions();
+  const accepted = list.find(isAccepted);
+  if (!accepted) throw new Error("No accepted submission found. Log in to LeetCode in Chrome and solve a problem first.");
+  return queuedSync(await submissionToSolution(accepted));
+}
+
+async function submissionToSolution(item) {
+  const id = String(item.id);
+  const detail = await getSubmissionDetails(id);
+  const slug = detail.slug || item.titleSlug || item.title_slug || "";
+  const question = slug ? await getQuestion(slug) : {};
+  return {
+    id,
+    code: detail.code,
+    language: detail.language || item.langName || item.lang || "",
+    status: detail.status || statusOf(item),
+    slug,
+    title: question.title || detail.title || item.title,
+    difficulty: question.difficulty || detail.difficulty,
+    num: question.num || detail.num || problemNumber(item.title)
+  };
+}
+
+async function listRecentSubmissions() {
+  try {
+    const data = await leetcodeGraphql(`
+      query recentSubmissions($offset: Int!, $limit: Int!) {
+        submissionList(offset: $offset, limit: $limit) {
+          submissions { id title titleSlug statusDisplay lang timestamp }
+        }
+      }
+    `, { offset: 0, limit: 20 });
+    const list = data?.submissionList?.submissions;
+    if (Array.isArray(list)) return list;
+  } catch {}
+  const data = await leetcodeGraphql(`
+    query globalData {
+      userStatus { username isSignedIn }
+    }
+  `);
+  const username = data?.userStatus?.username;
+  if (!username) throw new Error("Could not read LeetCode submissions. Stay logged in to leetcode.com in Chrome.");
+  const ac = await leetcodeGraphql(`
+    query recentAc($username: String!, $limit: Int!) {
+      recentAcSubmissionList(username: $username, limit: $limit) {
+        id title titleSlug timestamp
+      }
+    }
+  `, { username, limit: 20 });
+  const list = ac?.recentAcSubmissionList;
+  if (!Array.isArray(list)) throw new Error("Could not read LeetCode submissions. Stay logged in to leetcode.com in Chrome.");
+  return list.map(item => ({ ...item, statusDisplay: "Accepted" }));
+}
+
+async function getSubmissionDetails(id) {
+  const numericId = Number(id);
+  const data = await leetcodeGraphql(`
+    query submissionDetails($submissionId: Int!) {
+      submissionDetails(submissionId: $submissionId) {
+        code
+        statusDisplay
+        lang { name }
+        question { title titleSlug difficulty questionFrontendId }
+      }
+    }
+  `, { submissionId: Number.isFinite(numericId) ? numericId : 0 });
+  const detail = data?.submissionDetails;
+  if (!detail?.code) throw new Error("LeetCode did not return the submitted code.");
+  return {
+    code: detail.code,
+    status: detail.statusDisplay,
+    language: detail.lang?.name,
+    title: detail.question?.title,
+    slug: detail.question?.titleSlug,
+    difficulty: String(detail.question?.difficulty || "").toLowerCase(),
+    num: detail.question?.questionFrontendId
+  };
+}
+
+async function getQuestion(slug) {
+  try {
+    const data = await leetcodeGraphql(`
+      query questionTitle($titleSlug: String!) {
+        question(titleSlug: $titleSlug) {
+          questionFrontendId
+          title
+          titleSlug
+          difficulty
+        }
+      }
+    `, { titleSlug: slug });
+    const question = data?.question;
+    if (!question) return {};
+    return {
+      num: question.questionFrontendId,
+      title: question.title,
+      slug: question.titleSlug,
+      difficulty: String(question.difficulty || "").toLowerCase()
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function leetcodeGraphql(query, variables) {
+  const [session, csrf] = await Promise.all([
+    chrome.cookies.get({ url: "https://leetcode.com", name: "LEETCODE_SESSION" }),
+    chrome.cookies.get({ url: "https://leetcode.com", name: "csrftoken" })
+  ]);
+  if (!session?.value) throw new Error("Log in to leetcode.com in Chrome. LeetSync uses that session to read accepted code.");
+  const response = await fetch("https://leetcode.com/graphql/", {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "content-type": "application/json",
+      "x-csrftoken": csrf?.value || "",
+      referer: "https://leetcode.com/"
+    },
+    body: JSON.stringify({ query, variables })
+  });
+  const data = await response.json();
+  if (!response.ok || data.errors) throw new Error(data.errors?.[0]?.message || "LeetCode GraphQL request failed.");
+  return data.data;
+}
+
+async function syncSolution(solution) {
+  const settings = await loadSettings();
+  const target = repositoryParts(settings);
+  if (!String(settings.token || "").trim() || !target) {
+    return { ok: false, error: "Open LeetSync and connect a GitHub repository first." };
+  }
+  if (!solution.num || !solution.difficulty) {
+    const extra = solution.slug ? await getQuestion(solution.slug) : {};
+    solution = { ...extra, ...solution, num: solution.num || extra.num, difficulty: solution.difficulty || extra.difficulty };
+  }
+  const status = String(solution.status || "");
+  if (settings.syncOnlyAccepted && !/^accepted$/i.test(status)) {
+    return { ok: true, skipped: true, message: `${status || "Not accepted"} — not synced.` };
+  }
+  if (!solution.code) return { ok: false, error: "LeetCode did not return the submitted code." };
+
+  const id = solution.id ? String(solution.id) : "";
+  const syncedIds = (settings.syncedIds || []).map(String);
+  if (id && syncedIds.includes(id)) {
+    return { ok: true, skipped: true, message: "Already synced this submission." };
+  }
+
+  const token = settings.token.trim();
+  const path = makePath(settings.pathTemplate, solution);
+  const base = `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}`;
+  let existing;
+  try {
+    existing = await githubFetch(`${base}?ref=${encodeURIComponent(settings.branch || "main")}`, {}, token);
+  } catch (error) {
+    if (!/not found/i.test(error.message)) throw error;
+  }
+
+  const content = bytesToBase64(new TextEncoder().encode(withTrailingNewline(solution.code)));
+  if (existing?.content && existing.content.replace(/\n/g, "") === content) {
+    await rememberSync(id, { ok: true, skipped: true, message: `Already up to date: ${path}`, path }, solution);
+    return { ok: true, skipped: true, message: `Already up to date: ${path}`, path };
+  }
+
+  const body = {
+    message: `${existing ? "Update" : "Add"} ${solution.num ? `${solution.num}. ` : ""}${solution.title || solution.slug}`,
+    content,
+    branch: settings.branch || "main"
+  };
+  if (existing?.sha) body.sha = existing.sha;
+  await githubFetch(base, {
+    method: "PUT",
+    body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json" }
+  }, token);
+
+  await updateStats(solution, Boolean(existing));
+  const result = { ok: true, message: `${existing ? "Updated" : "Synced"} ${path}`, path };
+  await rememberSync(id, result, solution);
+  return result;
+}
+
+async function rememberSync(id, result, solution) {
+  const stored = await chrome.storage.local.get({ syncedIds: [] });
+  const syncedIds = [...new Set([...(stored.syncedIds || []).map(String), id].filter(Boolean))].slice(-400);
+  await chrome.storage.local.set({
+    syncedIds,
+    lastSync: { ...result, title: solution.title, slug: solution.slug, at: Date.now() }
+  });
+}
+
+function repositoryParts(settings) {
+  let owner = String(settings.owner || settings.repository || "").trim();
+  let repo = String(settings.repo || "").trim();
+  const source = [owner, repo, settings.repository].find(value => /github\.com\//i.test(String(value || "")));
+  if (source) {
+    try {
+      const url = new URL(source.startsWith("http") ? source : `https://${source}`);
+      const parts = url.pathname.split("/").filter(Boolean);
+      if (url.hostname.toLowerCase() === "github.com" && parts.length >= 2) {
+        owner = parts[0];
+        repo = parts[1];
+      }
+    } catch {
+      return null;
+    }
+  } else if (!repo && owner.includes("/")) {
+    [owner, repo] = owner.split("/");
+  } else if (repo.includes("/")) {
+    const parts = repo.split("/").filter(Boolean);
+    if (parts.length >= 2) [owner, repo] = parts.slice(-2);
+  }
+  owner = owner.replace(/^@/, "").replace(/^\/+|\/+$/g, "");
+  repo = repo.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  return owner && repo ? { owner, repo } : null;
+}
+
+function makePath(template, solution) {
+  const ext = extensionFor(solution.language);
+  const num = String(solution.num || problemNumber(solution.title) || "").replace(/\D/g, "");
+  const values = {
+    num,
+    slug: sanitizePathPart(solution.slug || "problem"),
+    title: sanitizePathPart(solution.title || solution.slug || "problem"),
+    difficulty: sanitizePathPart(solution.difficulty || "unknown"),
+    lang: sanitizePathPart(solution.language || "text"),
+    ext: sanitizePathPart(ext)
+  };
+  let path = template || DEFAULTS.pathTemplate;
+  if (!values.num) path = path.replace(/\{num\}-?/g, "");
+  path = path.replace(/\{(num|slug|title|difficulty|lang|ext)\}/g, (_, key) => values[key]);
+  path = path.replace(/\\/g, "/").split("/").filter(part => part && part !== "." && part !== "..").join("/");
+  return path || `${values.num ? `${values.num}-` : ""}${values.slug}.${ext}`;
+}
+
+function problemNumber(title = "") {
+  return String(title).match(/^(\d+)/)?.[1] || "";
+}
+
+function sanitizePathPart(value) {
+  return String(value)
+    .replace(/[<>:"|?*\\]/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/^\.+/, "")
+    .slice(0, 80) || "file";
+}
+
+function extensionFor(language = "") {
+  const key = String(language).toLowerCase().replace(/\s+/g, "");
+  return ({
+    python: "py", python3: "py", pythonml: "py", pythondata: "py",
+    javascript: "js", typescript: "ts", java: "java", cpp: "cpp", "c++": "cpp", c: "c",
+    csharp: "cs", "c#": "cs", golang: "go", go: "go", rust: "rs", kotlin: "kt",
+    swift: "swift", ruby: "rb", php: "php", scala: "scala", dart: "dart", sql: "sql",
+    mysql: "sql", mssql: "sql", oraclesql: "sql", postgresql: "sql", bash: "sh",
+    racket: "rkt", erlang: "erl", elixir: "ex", html: "html"
+  })[key] || "txt";
+}
+
+function isAccepted(item) {
+  return /^accepted$/i.test(statusOf(item));
+}
+
+function statusOf(item = {}) {
+  const raw = item.statusDisplay || item.status_display || item.status_msg || item.status;
+  if (raw === 10 || raw === "10" || item.status_code === 10 || item.statusCode === 10) return "Accepted";
+  return String(raw || "");
+}
+
+async function updateStats(solution, alreadyExists) {
+  const stored = await chrome.storage.local.get({ stats: DEFAULTS.stats });
+  const stats = { ...DEFAULTS.stats, ...(stored.stats || {}) };
+  if (!alreadyExists) {
+    stats.total += 1;
+    const difficulty = String(solution.difficulty || "").toLowerCase();
+    if (["easy", "medium", "hard"].includes(difficulty)) stats[difficulty] += 1;
+  }
+  const today = localDateKey();
+  stats.days = [...new Set([...(stats.days || []), today])].sort().slice(-90);
+  stats.streak = calculateStreak(stats.days);
+  await chrome.storage.local.set({ stats });
+}
+
+function calculateStreak(days) {
+  const active = new Set(days);
+  const cursor = new Date();
+  cursor.setHours(0, 0, 0, 0);
+  if (!active.has(localDateKey(cursor))) cursor.setDate(cursor.getDate() - 1);
+  let streak = 0;
+  while (active.has(localDateKey(cursor))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+function localDateKey(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function withTrailingNewline(code) {
+  return /(?:\n|\r\n)$/.test(code) ? code : `${code}\n`;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  return btoa(binary);
+}
