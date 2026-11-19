@@ -5,8 +5,11 @@ const DEFAULTS = {
   branch: "main",
   pathTemplate: "{num}-{slug}.{ext}",
   syncOnlyAccepted: true,
+  dailyGoal: 3,
   stats: { total: 0, easy: 0, medium: 0, hard: 0, days: [], streak: 0 },
   lastSync: null,
+  syncHistory: [],
+  activityDays: {},
   syncedIds: [],
   pollSeeded: false,
   seedIds: []
@@ -14,6 +17,7 @@ const DEFAULTS = {
 
 const OLD_PATH = "solutions/{slug}/{slug}.{ext}";
 let syncLock = Promise.resolve();
+let bulkSyncLock = null;
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(null);
@@ -51,6 +55,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             stats: DEFAULTS.stats,
             lastSync: null,
             syncedIds: [],
+            syncHistory: [],
+            activityDays: {},
             pollSeeded: false,
             seedIds: []
           });
@@ -69,6 +75,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       if (message.type === "syncLatest") {
         sendResponse(await syncLatestAccepted());
+        return;
+      }
+      if (message.type === "syncAllAccepted") {
+        sendResponse(await syncAllAccepted());
+        return;
+      }
+      if (message.type === "setDailyGoal") {
+        const dailyGoal = Math.min(20, Math.max(1, Number.parseInt(message.dailyGoal, 10) || DEFAULTS.dailyGoal));
+        await chrome.storage.local.set({ dailyGoal });
+        sendResponse({ ok: true, dailyGoal });
+        return;
+      }
+      if (message.type === "resetSettings") {
+        await chrome.storage.local.clear();
+        await chrome.storage.local.set(DEFAULTS);
+        sendResponse({ ok: true, settings: await loadSettings() });
         return;
       }
       sendResponse({ ok: false, error: "Unknown message" });
@@ -118,7 +140,8 @@ function normalizeSettings(input = {}) {
     repo: merged.repo,
     branch: merged.branch,
     pathTemplate,
-    syncOnlyAccepted: merged.syncOnlyAccepted
+    syncOnlyAccepted: merged.syncOnlyAccepted,
+    dailyGoal: Math.min(20, Math.max(1, Number.parseInt(merged.dailyGoal, 10) || DEFAULTS.dailyGoal))
   };
 }
 
@@ -206,6 +229,57 @@ async function syncLatestAccepted() {
   return queuedSync(await submissionToSolution(accepted));
 }
 
+async function syncAllAccepted() {
+  if (bulkSyncLock) return bulkSyncLock;
+  bulkSyncLock = (async () => {
+    const settings = await loadSettings();
+    if (!settings.token || !repositoryParts(settings)) throw new Error("Open LeetSync and connect a GitHub repository first.");
+    const known = new Set((settings.syncedIds || []).map(String));
+    let offset = 0;
+    let scanned = 0;
+    let synced = 0;
+    let skipped = 0;
+    let failed = 0;
+    let usedFallback = false;
+    const pageSize = 50;
+
+    while (true) {
+      const page = await listSubmissionsPage(offset, pageSize);
+      const list = page.list;
+      usedFallback ||= page.fallback;
+      if (!list.length) break;
+      scanned += list.length;
+      for (const item of list) {
+        const id = String(item.id || "");
+        if (!id || !isAccepted(item)) continue;
+        if (known.has(id)) { skipped += 1; continue; }
+        try {
+          const result = await queuedSync(await submissionToSolution(item));
+          known.add(id);
+          if (result?.ok && !result.skipped) synced += 1;
+          else skipped += 1;
+        } catch (error) {
+          failed += 1;
+          console.warn("LeetSync bulk sync:", error.message);
+        }
+      }
+      if (list.length < pageSize || page.fallback) break;
+      offset += pageSize;
+    }
+
+    if (!scanned) throw new Error("No submissions found. Log in to LeetCode in Chrome and try again.");
+    if (!synced && failed) throw new Error("Could not sync the accepted submissions. Check your GitHub connection and try again.");
+    const scope = usedFallback ? " from the most recent submissions" : "";
+    const failures = failed ? ` ${failed} could not be synced.` : "";
+    return { ok: true, message: synced ? `Synced ${synced} accepted solution${synced === 1 ? "" : "s"}${scope}.${failures}` : `All accepted submissions already synced${scope}.`, synced, skipped, failed };
+  })();
+  try {
+    return await bulkSyncLock;
+  } finally {
+    bulkSyncLock = null;
+  }
+}
+
 async function submissionToSolution(item) {
   const id = String(item.id);
   const detail = await getSubmissionDetails(id);
@@ -219,11 +293,17 @@ async function submissionToSolution(item) {
     slug,
     title: question.title || detail.title || item.title,
     difficulty: question.difficulty || detail.difficulty,
-    num: question.num || detail.num || problemNumber(item.title)
+    num: question.num || detail.num || problemNumber(item.title),
+    solvedAt: item.timestamp
   };
 }
 
 async function listRecentSubmissions() {
+  const page = await listSubmissionsPage(0, 20);
+  return page.list;
+}
+
+async function listSubmissionsPage(offset, limit) {
   try {
     const data = await leetcodeGraphql(`
       query recentSubmissions($offset: Int!, $limit: Int!) {
@@ -231,10 +311,11 @@ async function listRecentSubmissions() {
           submissions { id title titleSlug statusDisplay lang timestamp }
         }
       }
-    `, { offset: 0, limit: 20 });
+    `, { offset, limit });
     const list = data?.submissionList?.submissions;
-    if (Array.isArray(list)) return list;
+    if (Array.isArray(list)) return { list, fallback: false };
   } catch {}
+  if (offset > 0) return { list: [], fallback: true };
   const data = await leetcodeGraphql(`
     query globalData {
       userStatus { username isSignedIn }
@@ -248,10 +329,10 @@ async function listRecentSubmissions() {
         id title titleSlug timestamp
       }
     }
-  `, { username, limit: 20 });
+  `, { username, limit });
   const list = ac?.recentAcSubmissionList;
   if (!Array.isArray(list)) throw new Error("Could not read LeetCode submissions. Stay logged in to leetcode.com in Chrome.");
-  return list.map(item => ({ ...item, statusDisplay: "Accepted" }));
+  return { list: list.map(item => ({ ...item, statusDisplay: "Accepted" })), fallback: true };
 }
 
 async function getSubmissionDetails(id) {
@@ -382,10 +463,27 @@ async function syncSolution(solution) {
 }
 
 async function rememberSync(id, result, solution) {
-  const stored = await chrome.storage.local.get({ syncedIds: [] });
+  const stored = await chrome.storage.local.get({ syncedIds: [], syncHistory: [], activityDays: {} });
   const syncedIds = [...new Set([...(stored.syncedIds || []).map(String), id].filter(Boolean))].slice(-400);
+  const item = {
+    id,
+    title: solution.title || solution.slug || "Untitled problem",
+    slug: solution.slug || "",
+    difficulty: String(solution.difficulty || "unknown").toLowerCase(),
+    path: result.path || "",
+    at: Date.now()
+  };
+  const syncHistory = [item, ...(stored.syncHistory || []).filter(entry => String(entry.id || "") !== id)].slice(0, 30);
+  const date = localDateKey(solutionDate(solution.solvedAt));
+  const activityDays = { ...(stored.activityDays || {}) };
+  activityDays[date] = Math.min(99, Number(activityDays[date] || 0) + (result.skipped ? 0 : 1));
+  for (const key of Object.keys(activityDays)) {
+    if ((Date.now() - new Date(`${key}T00:00:00`).getTime()) / 86400000 > 90) delete activityDays[key];
+  }
   await chrome.storage.local.set({
     syncedIds,
+    syncHistory,
+    activityDays,
     lastSync: { ...result, title: solution.title, slug: solution.slug, at: Date.now() }
   });
 }
@@ -476,7 +574,7 @@ async function updateStats(solution, alreadyExists) {
     const difficulty = String(solution.difficulty || "").toLowerCase();
     if (["easy", "medium", "hard"].includes(difficulty)) stats[difficulty] += 1;
   }
-  const today = localDateKey();
+  const today = localDateKey(solutionDate(solution.solvedAt));
   stats.days = [...new Set([...(stats.days || []), today])].sort().slice(-90);
   stats.streak = calculateStreak(stats.days);
   await chrome.storage.local.set({ stats });
@@ -500,6 +598,12 @@ function localDateKey(date = new Date()) {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+function solutionDate(value) {
+  const timestamp = Number(value);
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return new Date();
+  return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp);
 }
 
 function withTrailingNewline(code) {

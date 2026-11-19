@@ -1,179 +1,396 @@
-const dashboard = document.getElementById("dashboard");
-const setup = document.getElementById("setup");
-const notice = document.getElementById("notice");
-let currentSettings = {};
-let editing = false;
-
+const $ = (id) => document.getElementById(id);
+const popupHeight = Math.min(
+  480,
+  Math.max(400, Math.floor(600 / Math.max(1, window.devicePixelRatio || 1))),
+);
+document.documentElement.style.setProperty("--popup-height", `${popupHeight}px`);
+let settings = {};
+let noticeTimer;
+const templateTokens = [
+  "{num}",
+  "{slug}",
+  "{title}",
+  "{difficulty}",
+  "{lang}",
+  "{ext}",
+];
+document
+  .querySelectorAll(".nav button")
+  .forEach((button) =>
+    button.addEventListener("click", () => showView(button.dataset.view)),
+  );
+$("settingsForm").addEventListener("submit", saveSettings);
+$("backSettings").addEventListener("click", () => showView("trackView"));
+$("toggleToken").addEventListener("click", (event) => {
+  const input = $("token");
+  input.type = input.type === "password" ? "text" : "password";
+  event.currentTarget.textContent = input.type === "password" ? "Show" : "Hide";
+});
+$("test").addEventListener("click", testConnection);
+$("syncLatest").addEventListener("click", (event) =>
+  runSync(event.currentTarget, "syncLatest", "Sync last accepted"),
+);
+$("syncAll").addEventListener("click", (event) =>
+  runSync(event.currentTarget, "syncAllAccepted", "Sync all unsynced accepts"),
+);
+$("syncAllProgress").addEventListener("click", (event) =>
+  runSync(event.currentTarget, "syncAllAccepted", "Sync all"),
+);
+$("increaseGoal").addEventListener("click", () => changeGoal(1));
+$("decreaseGoal").addEventListener("click", () => changeGoal(-1));
+$("openRepo").addEventListener("click", () => {
+  if (settings.owner && settings.repo)
+    chrome.tabs.create({
+      url: `https://github.com/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}`,
+    });
+});
+$("pathTemplate").addEventListener("input", renderPathPreview);
+$("templateChips").replaceChildren(
+  ...templateTokens.map((token) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chip";
+    button.textContent = token;
+    button.addEventListener("click", () => insertToken(token));
+    return button;
+  }),
+);
+$("resetSettings").addEventListener("click", () =>
+  $("confirmReset").showModal(),
+);
+$("cancelReset").addEventListener("click", () => $("confirmReset").close());
+$("confirmResetButton").addEventListener("click", resetSettings);
 load();
 
-document.getElementById("settingsButton").addEventListener("click", openSetup);
-document.getElementById("changeRepo").addEventListener("click", openSetup);
-document.getElementById("backButton").addEventListener("click", () => {
-  editing = false;
-  render(currentSettings);
-});
-document.getElementById("toggleToken").addEventListener("click", event => {
-  const input = document.getElementById("token");
-  const hidden = input.type === "password";
-  input.type = hidden ? "text" : "password";
-  event.currentTarget.textContent = hidden ? "Hide" : "Show";
-});
-document.getElementById("settingsForm").addEventListener("submit", async event => {
+async function load() {
+  try {
+    settings = await chrome.runtime.sendMessage({ type: "getSettings" });
+    render();
+  } catch (error) {
+    notify(error.message || "Could not load settings.", true);
+  }
+}
+function showView(id) {
+  document
+    .querySelectorAll(".view")
+    .forEach((view) => view.classList.toggle("hidden", view.id !== id));
+  document.querySelectorAll(".nav button").forEach((button) => {
+    const active = button.dataset.view === id;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-current", active ? "page" : "false");
+  });
+  const currentView = $(id);
+  if (currentView) {
+    currentView.scrollTop = 0;
+    requestAnimationFrame(() => {
+      currentView.scrollTop = 0;
+    });
+  }
+  if (id === "settingsView") fillSettings();
+}
+function render() {
+  const connected = Boolean(settings.token && settings.owner && settings.repo);
+  $("connectionStatus").innerHTML =
+    `<i></i>${connected ? "Synced" : "Setup needed"}`;
+  $("connectionStatus").classList.toggle("offline", !connected);
+  showView(connected ? "trackView" : "settingsView");
+  renderStats();
+}
+function renderStats() {
+  const stats = {
+      total: 0,
+      easy: 0,
+      medium: 0,
+      hard: 0,
+      days: [],
+      streak: 0,
+      ...(settings.stats || {}),
+    };
+  for (const key of ["total", "easy", "medium", "hard"])
+    $(key).textContent = stats[key] || 0;
+  const sum = Math.max(
+    1,
+    Number(stats.easy) + Number(stats.medium) + Number(stats.hard),
+  );
+  const easy = (Number(stats.easy) / sum) * 100,
+    medium = (Number(stats.medium) / sum) * 100;
+  $("donut").style.setProperty("--portion", `${easy}%`);
+  $("donut").style.setProperty("--portion2", `${easy + medium}%`);
+  $("donut").style.setProperty("--portion3", "100%");
+  const last = settings.lastSync;
+  $("lastWhen").textContent = last?.at
+    ? `Last synced · ${relative(last.at)}`
+    : "No solutions synced yet";
+  $("lastTitle").textContent =
+    last?.title || "Submit an accepted solution on LeetCode";
+  $("repository").textContent =
+    settings.owner && settings.repo
+      ? `${settings.owner}/${settings.repo}`
+      : "Connect a GitHub repository";
+  $("branchLabel").textContent = settings.branch || "main";
+  $("openRepo").disabled = !(settings.owner && settings.repo);
+  const activity = {
+      ...Object.fromEntries((stats.days || []).map((day) => [day, 1])),
+      ...(settings.activityDays || {}),
+    },
+    today = dateKey(new Date()),
+    count = Number(activity[today] || 0),
+    goal = Number(settings.dailyGoal) || 3;
+  $("solvedToday").textContent = count;
+  $("dailyGoalLabel").textContent = goal;
+  $("goalBar").style.width = `${Math.min(100, (count / goal) * 100)}%`;
+  $("goalHint").textContent =
+    count >= goal
+      ? "Daily goal reached. Great work!"
+      : count
+        ? `${goal - count} more today to reach your goal.`
+        : "Sync an accepted solve to get started.";
+  $("streak").textContent = stats.streak || 0;
+  $("maxStreak").textContent = maxStreak(stats.days || []);
+  $("dailyGoal").textContent = goal;
+  const timeline = $("timeline");
+  timeline.replaceChildren();
+  let recent = 0;
+  for (let offset = 27; offset >= 0; offset--) {
+    const date = new Date();
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() - offset);
+    const value = Number(activity[dateKey(date)] || 0);
+    recent += value;
+    const cell = document.createElement("i");
+    cell.className =
+      value >= 3 ? "many" : value === 2 ? "two" : value ? "one" : "";
+    cell.title = `${date.toLocaleDateString()}: ${value} solved`;
+    timeline.append(cell);
+  }
+  $("activityCount").textContent = `${recent} solves`;
+  renderHistory(settings.syncHistory || []);
+  renderInsights(stats, count);
+}
+function renderHistory(entries) {
+  const list = $("history");
+  list.replaceChildren();
+  if (!entries.length) {
+    const li = document.createElement("li");
+    li.textContent = "No solutions synced yet.";
+    list.append(li);
+    return;
+  }
+  for (const entry of entries.slice(0, 3)) {
+    const li = document.createElement("li"),
+      dot = document.createElement("i"),
+      box = document.createElement("div"),
+      title = document.createElement("b"),
+      meta = document.createElement("small"),
+      time = document.createElement("time");
+    dot.className = "check";
+    dot.setAttribute("aria-hidden", "true");
+    dot.innerHTML = '<svg viewBox="0 0 20 20"><path d="m4 10 4 4 8-9" /></svg>';
+    title.textContent = entry.title || entry.slug || "Solution";
+    meta.textContent =
+      [entry.difficulty, entry.path].filter(Boolean).join(" · ") || "LeetCode";
+    time.textContent = relative(entry.at);
+    box.append(title, meta);
+    li.append(dot, box, time);
+    list.append(li);
+  }
+}
+function renderInsights(stats, todayCount) {
+  const ranked = ["easy", "medium", "hard"].map((key) => [
+    key,
+    Number(stats[key]) || 0,
+  ]);
+  ranked.sort((a, b) => b[1] - a[1]);
+  $("insightMessage").textContent = todayCount
+    ? `You synced ${todayCount} accepted solution${todayCount === 1 ? "" : "s"} today.`
+    : "Your synced solutions will appear here.";
+  $("strongest").textContent = ranked[0][1]
+    ? `${capitalize(ranked[0][0])} · ${ranked[0][1]} solved`
+    : "Solve a problem to find your strongest area";
+  $("focus").textContent =
+    `${capitalize(ranked[2][0])} · ${ranked[2][1]} solved`;
+  $("recommendation").textContent = stats.streak
+    ? `Keep your ${stats.streak}-day streak going.`
+    : "Sync your first accepted solution.";
+  $("recommendationDetail").textContent =
+    "Insights use only data stored by LeetSync.";
+}
+function fillSettings() {
+  $("token").value = settings.token || "";
+  $("repositoryInput").value =
+    settings.owner && settings.repo ? `${settings.owner}/${settings.repo}` : "";
+  $("branch").value = settings.branch || "main";
+  $("pathTemplate").value = settings.pathTemplate || "{num}-{slug}.{ext}";
+  $("syncOnlyAccepted").checked = settings.syncOnlyAccepted !== false;
+  $("settingsTitle").textContent = settings.token
+    ? "Repository settings"
+    : "Connect GitHub";
+  $("settingsDescription").textContent = settings.token
+    ? "Update where your accepted solutions are saved."
+    : "Connect the repository where LeetSync should save your solutions.";
+  $("saveButton").textContent = settings.token
+    ? "Save changes"
+    : "Save and connect";
+  $("backSettings").classList.toggle("hidden", !settings.token);
+  renderPathPreview();
+}
+function formSettings() {
+  return {
+    token: $("token").value.trim(),
+    repository: $("repositoryInput").value.trim(),
+    owner: $("repositoryInput").value.trim(),
+    repo: "",
+    branch: $("branch").value.trim(),
+    pathTemplate: $("pathTemplate").value.trim(),
+    syncOnlyAccepted: $("syncOnlyAccepted").checked,
+    dailyGoal: settings.dailyGoal || 3,
+  };
+}
+async function saveSettings(event) {
   event.preventDefault();
-  const button = document.getElementById("saveButton");
+  const button = $("saveButton");
   button.disabled = true;
   try {
-    const result = await chrome.runtime.sendMessage({ type: "saveSettings", settings: readForm() });
-    if (!result?.ok) throw new Error(result?.error || "Could not connect to GitHub.");
-    currentSettings = result.settings || await chrome.runtime.sendMessage({ type: "getSettings" });
-    editing = false;
-    show(result.message || "Connected. Accepted solutions will sync automatically.");
-    render(currentSettings);
+    const result = await chrome.runtime.sendMessage({
+      type: "saveSettings",
+      settings: formSettings(),
+    });
+    if (!result?.ok)
+      throw new Error(result?.error || "Could not connect to GitHub.");
+    settings =
+      result.settings ||
+      (await chrome.runtime.sendMessage({ type: "getSettings" }));
+    notify(result.message || "Settings saved.");
+    render();
   } catch (error) {
-    show(error.message, true);
+    notify(error.message, true);
   } finally {
     button.disabled = false;
   }
-});
-document.getElementById("test").addEventListener("click", async event => {
+}
+async function testConnection(event) {
   const button = event.currentTarget;
   button.disabled = true;
-  button.textContent = "Checking…";
+  button.textContent = "Testing…";
   try {
-    const result = await chrome.runtime.sendMessage({ type: "testConnection", settings: readForm() });
-    show(result.ok ? result.message : result.error, !result.ok);
+    const result = await chrome.runtime.sendMessage({
+      type: "testConnection",
+      settings: formSettings(),
+    });
+    notify(
+      result?.ok ? result.message : result?.error || "Connection failed.",
+      !result?.ok,
+    );
   } catch (error) {
-    show(error.message, true);
+    notify(error.message, true);
   } finally {
     button.disabled = false;
     button.textContent = "Test connection";
   }
-});
-document.getElementById("syncLatest").addEventListener("click", async event => {
-  const button = event.currentTarget;
+}
+async function runSync(button, type, label) {
   button.disabled = true;
   button.textContent = "Syncing…";
   try {
-    const result = await chrome.runtime.sendMessage({ type: "syncLatest" });
-    show(result?.ok ? (result.message || "Synced the last accepted solution.") : (result?.error || "Could not sync."), !result?.ok);
-    currentSettings = await chrome.runtime.sendMessage({ type: "getSettings" });
-    render(currentSettings);
-  } catch {
-    show("Reload the LeetCode tab and try again.", true);
+    const result = await chrome.runtime.sendMessage({ type });
+    notify(
+      result?.ok ? result.message : result?.error || "Sync failed.",
+      !result?.ok,
+    );
+    settings = await chrome.runtime.sendMessage({ type: "getSettings" });
+    renderStats();
+  } catch (error) {
+    notify(error.message || "Sync failed.", true);
   } finally {
     button.disabled = false;
-    button.textContent = "Sync last accepted";
+    button.textContent = label;
   }
-});
-
-function openSetup() {
-  editing = true;
-  render(currentSettings);
 }
-
-async function load() {
+async function changeGoal(delta) {
+  const result = await chrome.runtime.sendMessage({
+    type: "setDailyGoal",
+    dailyGoal: Math.min(
+      20,
+      Math.max(1, (Number(settings.dailyGoal) || 3) + delta),
+    ),
+  });
+  if (result?.ok) {
+    settings.dailyGoal = result.dailyGoal;
+    renderStats();
+  }
+}
+async function resetSettings(event) {
+  const button = event.currentTarget;
+  button.disabled = true;
   try {
-    currentSettings = await chrome.runtime.sendMessage({ type: "getSettings" });
-    render(currentSettings);
+    const result = await chrome.runtime.sendMessage({ type: "resetSettings" });
+    if (!result?.ok)
+      throw new Error(result?.error || "Could not clear settings.");
+    settings = result.settings;
+    $("confirmReset").close();
+    notify("Connection and local sync history cleared.");
+    render();
   } catch (error) {
-    show(error.message, true);
+    notify(error.message, true);
+  } finally {
+    button.disabled = false;
   }
 }
-
-function render(settings) {
-  const connected = Boolean(settings.token && settings.owner && settings.repo);
-  dashboard.classList.toggle("hidden", !connected || editing);
-  setup.classList.toggle("hidden", connected && !editing);
-  document.getElementById("settingsButton").classList.toggle("hidden", !connected || editing);
-  document.getElementById("backButton").classList.toggle("hidden", !connected);
-
-  if (connected && !editing) renderDashboard(settings);
-  else {
-    document.getElementById("setupTitle").textContent = connected ? "Repository settings" : "Connect GitHub";
-    document.getElementById("setupDescription").textContent = connected
-      ? "Change the destination repo, branch, or what gets synced."
-      : "Accepted solutions sync in the background while you stay logged in to LeetCode in Chrome. The token never leaves this browser.";
-    document.getElementById("saveButton").textContent = connected ? "Save changes" : "Save and connect";
-    fillForm(settings);
-  }
+function insertToken(token) {
+  const input = $("pathTemplate"),
+    start = input.selectionStart,
+    end = input.selectionEnd;
+  input.setRangeText(token, start, end, "end");
+  input.focus();
+  renderPathPreview();
 }
-
-function renderDashboard(settings) {
-  const stats = settings.stats || { total: 0, easy: 0, medium: 0, hard: 0, days: [] };
-  document.getElementById("streak").textContent = stats.streak || 0;
-  document.getElementById("total").textContent = stats.total || 0;
-  for (const key of ["easy", "medium", "hard"]) document.getElementById(key).textContent = stats[key] || 0;
-
-  const easy = Number(stats.easy) || 0;
-  const medium = Number(stats.medium) || 0;
-  const hard = Number(stats.hard) || 0;
-  const counted = easy + medium + hard || Number(stats.total) || 0;
-  const meter = document.getElementById("meter");
-  meter.replaceChildren();
-  if (counted) {
-    for (const [value, color] of [[easy, "var(--easy)"], [medium, "var(--medium)"], [hard, "var(--hard)"]]) {
-      if (!value) continue;
-      const slice = document.createElement("span");
-      slice.style.flex = String(value);
-      slice.style.background = color;
-      meter.append(slice);
-    }
-  }
-
-  const days = new Set(stats.days || []);
-  const week = document.getElementById("week");
-  week.replaceChildren();
-  for (let offset = 6; offset >= 0; offset--) {
-    const date = new Date();
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - offset);
-    const key = localDateKey(date);
-    const day = document.createElement("li");
-    day.className = `week-day${days.has(key) ? " active" : ""}${offset === 0 ? " today" : ""}`;
-    day.innerHTML = `<span>${date.toLocaleDateString(undefined, { weekday: "narrow" })}</span><b></b>`;
-    day.title = date.toLocaleDateString();
-    week.append(day);
-  }
-
-  document.getElementById("repository").textContent = `${settings.owner}/${settings.repo}`;
-  document.getElementById("branchLabel").textContent = settings.branch || "main";
-  document.getElementById("syncState").textContent = "Automatic sync";
-  document.getElementById("openRepo").href = `https://github.com/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}`;
-  const last = settings.lastSync;
-  document.getElementById("lastSync").textContent = last?.at
-    ? `Last synced ${last.title || "solution"} · ${formatDate(last.at)}`
-    : "Solve a problem on LeetCode. New accepts sync automatically.";
-}
-
-function fillForm(settings) {
-  document.getElementById("token").value = settings.token || "";
-  document.getElementById("repositoryInput").value = settings.owner && settings.repo ? `${settings.owner}/${settings.repo}` : "";
-  document.getElementById("branch").value = settings.branch || "main";
-  document.getElementById("pathTemplate").value = settings.pathTemplate || "{num}-{slug}.{ext}";
-  document.getElementById("syncOnlyAccepted").checked = settings.syncOnlyAccepted !== false;
-}
-
-function readForm() {
-  return {
-    token: document.getElementById("token").value.trim(),
-    repository: document.getElementById("repositoryInput").value.trim(),
-    owner: document.getElementById("repositoryInput").value.trim(),
-    repo: "",
-    branch: document.getElementById("branch").value.trim(),
-    pathTemplate: document.getElementById("pathTemplate").value.trim(),
-    syncOnlyAccepted: document.getElementById("syncOnlyAccepted").checked
+function renderPathPreview() {
+  const template = $("pathTemplate").value || "{num}-{slug}.{ext}";
+  const example = {
+    num: "1",
+    slug: "two-sum",
+    title: "Two-Sum",
+    difficulty: "easy",
+    lang: "python",
+    ext: "py",
   };
+  $("pathPreview").textContent =
+    `Preview: ${template.replace(/\{(num|slug|title|difficulty|lang|ext)\}/g, (_, key) => example[key])}`;
 }
-
-function localDateKey(date) {
+function dateKey(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
-
-function formatDate(timestamp) {
-  return new Date(timestamp).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+function relative(value) {
+  const mins = Math.max(
+    0,
+    Math.round((Date.now() - new Date(value).getTime()) / 60000),
+  );
+  return mins < 1
+    ? "just now"
+    : mins < 60
+      ? `${mins} min ago`
+      : mins < 1440
+        ? `${Math.round(mins / 60)} hr ago`
+        : `${Math.round(mins / 1440)} days ago`;
 }
-
-function show(message, error = false) {
-  notice.textContent = message || "";
-  notice.className = `notice${error ? " error" : ""}`;
+function maxStreak(days) {
+  let best = 0,
+    run = 0,
+    prev;
+  for (const key of [...new Set(days)].sort()) {
+    const d = new Date(`${key}T00:00:00`);
+    run = prev && d - prev === 86400000 ? run + 1 : 1;
+    best = Math.max(best, run);
+    prev = d;
+  }
+  return best;
+}
+function capitalize(word) {
+  return word[0].toUpperCase() + word.slice(1);
+}
+function notify(message, error = false) {
+  clearTimeout(noticeTimer);
+  $("notice").textContent = message || "";
+  $("notice").classList.toggle("error", error);
+  if (message) noticeTimer = setTimeout(() => notify(""), error ? 7000 : 4500);
 }
