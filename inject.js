@@ -1,21 +1,26 @@
 (() => {
-  if (window.top !== window || window.__leetsyncHooked) return;
-  window.__leetsyncHooked = true;
+  if (window.top !== window) return;
+
+  const HOOK_KEY = Symbol.for("leetsync.hooked");
+  if (window[HOOK_KEY]) return;
+  Object.defineProperty(window, HOOK_KEY, { value: true, configurable: false, writable: false, enumerable: false });
 
   const TRACKED_RE = /\/submit\/?(\?|$)|\/submissions\/detail\/\d+\/check/;
+  const postMsg = window.postMessage.bind(window);
+  const xhrUrls = new WeakMap();
 
   const isTrackedUrl = (url) => Boolean(url && TRACKED_RE.test(String(url)));
 
   const notify = (url, body) => {
     if (!body || !isTrackedUrl(url)) return;
-    window.postMessage(
-      { source: "leetsync", type: "network", url: String(url), body },
+    postMsg(
+      { source: "leetsync", type: "network", url: String(url), body: String(body) },
       window.location.origin
     );
   };
 
   const notifyNavigation = () => {
-    window.postMessage(
+    postMsg(
       { source: "leetsync", type: "navigation", href: window.location.href },
       window.location.origin
     );
@@ -37,15 +42,16 @@
   const originalOpen = XMLHttpRequest.prototype.open;
   const originalSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function patchedOpen(method, url, ...rest) {
-    this.__leetsyncUrl = String(url || "");
+    xhrUrls.set(this, String(url || ""));
     return originalOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function patchedSend(...args) {
-    if (isTrackedUrl(this.__leetsyncUrl)) {
+    const trackedUrl = xhrUrls.get(this);
+    if (isTrackedUrl(trackedUrl)) {
       this.addEventListener("load", () => {
         try {
           if (!this.responseType || this.responseType === "text") {
-            notify(this.__leetsyncUrl, this.responseText);
+            notify(trackedUrl, this.responseText);
           }
         } catch {}
       });

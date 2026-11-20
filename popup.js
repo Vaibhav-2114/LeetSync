@@ -12,6 +12,7 @@ function fitPopupHeight() {
 fitPopupHeight();
 let settings = {};
 let noticeTimer;
+const SVG_NS = "http://www.w3.org/2000/svg";
 const templateTokens = [
   "{num}",
   "{slug}",
@@ -100,7 +101,16 @@ async function load() {
 }
 
 function isConnected() {
-  return Boolean(settings.token && settings.owner && settings.repo);
+  return Boolean(settings.hasToken && settings.owner && settings.repo);
+}
+
+function createCheckSvg() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", "m4.5 10.5 3.5 3.5 7.5-8");
+  svg.append(path);
+  return svg;
 }
 
 function showView(id) {
@@ -125,9 +135,9 @@ function showView(id) {
 
 function render() {
   const connected = isConnected();
-  $("connectionStatus").innerHTML =
-    `<i></i>${connected ? "Synced" : "Setup"}`;
-  $("connectionStatus").classList.toggle("offline", !connected);
+  const statusEl = $("connectionStatus");
+  statusEl.replaceChildren(document.createElement("i"), document.createTextNode(connected ? "Synced" : "Setup"));
+  statusEl.classList.toggle("offline", !connected);
   showView(connected ? "trackView" : "settingsView");
   renderStats();
 }
@@ -249,7 +259,7 @@ function renderHistory(entries) {
       time = document.createElement("time");
     dot.className = "check";
     dot.setAttribute("aria-hidden", "true");
-    dot.innerHTML = '<svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.5 3.5 7.5-8" /></svg>';
+    dot.append(createCheckSvg());
     title.textContent = entry.title || entry.slug || "Solution";
     meta.textContent =
       [entry.difficulty, entry.path].filter(Boolean).join(" · ") || "LeetCode";
@@ -287,7 +297,16 @@ function renderInsights(stats, todayCount) {
 
 function fillSettings() {
   const connected = isConnected();
-  $("token").value = settings.token || "";
+  const tokenInput = $("token");
+  tokenInput.value = "";
+  tokenInput.type = "password";
+  tokenInput.required = !settings.hasToken;
+  tokenInput.placeholder = settings.hasToken
+    ? `Saved (${settings.tokenHint || "••••"}) — leave blank to keep`
+    : "github_pat_…";
+  $("toggleToken").textContent = "Show";
+  $("toggleToken").setAttribute("aria-pressed", "false");
+  $("toggleToken").setAttribute("aria-label", "Show token");
   $("repositoryInput").value =
     settings.owner && settings.repo ? `${settings.owner}/${settings.repo}` : "";
   $("branch").value = settings.branch || "main";
@@ -335,6 +354,7 @@ async function saveSettings(event) {
     settings =
       result.settings ||
       (await chrome.runtime.sendMessage({ type: "getSettings" }));
+    $("token").value = "";
     notify(result.message || "Settings saved.");
     render();
   } catch (error) {

@@ -20,6 +20,11 @@ const MAX_SYNCED_IDS = 10000;
 const MAX_STATS_DAYS = 3650;
 const MAX_ACTIVITY_DAYS = 90;
 const MAX_BULK_PAGES = 200;
+const VALID_SUBMISSION_ID = /^\d{1,20}$/;
+const VALID_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const VALID_REPO = /^[A-Za-z0-9._-]{1,100}$/;
+const INVALID_BRANCH = /[\x00-\x1f\x7f~^:?*\[\\]|\.\.|^\/|\/$|\/\/|@\{|\.lock$/;
+const RESERVED_PATHS = /^(?:\.git(?:\/|$)|\.github\/workflows(?:\/|$))/i;
 
 let syncLock = Promise.resolve();
 let bulkSyncLock = null;
@@ -34,6 +39,35 @@ function freshDefaults() {
     syncedIds: [],
     seedIds: []
   };
+}
+
+function isExtensionPageSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.tab) return false;
+  const baseUrl = chrome.runtime.getURL("");
+  return typeof sender.url === "string" && sender.url.startsWith(baseUrl);
+}
+
+function isLeetCodeTabSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (!sender.tab) return false;
+  const senderUrl = sender.url || sender.tab.url || "";
+  return /^https:\/\/leetcode\.com(?:\/|$)/i.test(senderUrl);
+}
+
+function publicSettings(settings) {
+  const token = String(settings.token || "").trim();
+  const safe = { ...settings };
+  delete safe.token;
+  safe.hasToken = Boolean(token);
+  safe.tokenHint = token.length >= 4 ? `••••${token.slice(-4)}` : "";
+  return safe;
+}
+
+function sanitizeErrorMessage(message) {
+  return String(message || "Something went wrong")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}\b/g, "[redacted]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, "[redacted]");
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -54,19 +88,48 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === "leetsync-poll") pollAcceptedSubmissions();
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
       if (!message || typeof message !== "object") {
         sendResponse({ ok: false, error: "Invalid message" });
         return;
       }
+
+      // Content script action: only accepts a validated numeric submission ID and
+      // re-fetches authoritative code/metadata directly inside the service worker.
+      if (message.type === "syncSolution") {
+        if (!isExtensionPageSender(sender) && !isLeetCodeTabSender(sender)) {
+          sendResponse({ ok: false, error: "Unauthorized sender." });
+          return;
+        }
+        const rawId = String(message.solution?.id || "").trim();
+        if (!VALID_SUBMISSION_ID.test(rawId)) {
+          sendResponse({ ok: false, error: "Invalid submission ID." });
+          return;
+        }
+        const verified = await submissionToSolution({ id: rawId });
+        sendResponse(await queuedSync(verified));
+        return;
+      }
+
+      // All other actions are strictly restricted to extension pages (popup).
+      if (!isExtensionPageSender(sender)) {
+        sendResponse({ ok: false, error: "Unauthorized sender." });
+        return;
+      }
+
       if (message.type === "getSettings") {
-        sendResponse(await loadSettings());
+        sendResponse(publicSettings(await loadSettings()));
         return;
       }
       if (message.type === "saveSettings") {
-        const settings = normalizeSettings(message.settings);
+        const previous = await loadSettings();
+        const incoming = message.settings && typeof message.settings === "object" ? message.settings : {};
+        const settings = normalizeSettings({
+          ...incoming,
+          token: String(incoming.token || "").trim() || previous.token
+        });
         const connection = await testConnection(settings);
         if (!connection.ok) {
           sendResponse(connection);
@@ -76,7 +139,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           ...settings,
           branch: connection.branch || settings.branch || "main"
         };
-        const previous = await loadSettings();
         const destinationChanged = hasDestinationChanged(previous, resolvedSettings);
         const payload = destinationChanged
           ? {
@@ -92,16 +154,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           : resolvedSettings;
         await chrome.storage.local.set(payload);
         await ensurePollingAlarm();
-        sendResponse({ ok: true, message: connection.message, settings: await loadSettings() });
+        sendResponse({ ok: true, message: connection.message, settings: publicSettings(await loadSettings()) });
         pollAcceptedSubmissions();
         return;
       }
       if (message.type === "testConnection") {
-        sendResponse(await testConnection(normalizeSettings(message.settings || await loadSettings())));
-        return;
-      }
-      if (message.type === "syncSolution") {
-        sendResponse(await queuedSync(message.solution));
+        const previous = await loadSettings();
+        const incoming = message.settings && typeof message.settings === "object" ? message.settings : previous;
+        const candidate = normalizeSettings({
+          ...incoming,
+          token: String(incoming.token || "").trim() || previous.token
+        });
+        sendResponse(await testConnection(candidate));
         return;
       }
       if (message.type === "syncLatest") {
@@ -121,13 +185,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === "resetSettings") {
         await chrome.storage.local.clear();
         await chrome.storage.local.set(freshDefaults());
-        sendResponse({ ok: true, settings: await loadSettings() });
+        sendResponse({ ok: true, settings: publicSettings(await loadSettings()) });
         return;
       }
       sendResponse({ ok: false, error: "Unknown message" });
     } catch (error) {
-      console.error("LeetSync:", error);
-      sendResponse({ ok: false, error: error.message || "Something went wrong" });
+      const safeMsg = sanitizeErrorMessage(error?.message);
+      console.error("LeetSync:", safeMsg);
+      sendResponse({ ok: false, error: safeMsg });
     }
   })();
   return true;
@@ -166,7 +231,6 @@ function normalizeSettings(input = {}) {
     merged.repo = target.repo;
   }
   merged.token = String(merged.token || "").trim();
-  // Preserve explicit empty string so testConnection can detect repo.default_branch
   merged.branch = input.branch === undefined ? String(merged.branch || "").trim() : String(input.branch || "").trim();
   let pathTemplate = String(merged.pathTemplate || DEFAULTS.pathTemplate).trim() || DEFAULTS.pathTemplate;
   if (pathTemplate === OLD_PATH) pathTemplate = DEFAULTS.pathTemplate;
@@ -193,8 +257,18 @@ function hasDestinationChanged(previous, next) {
 }
 
 async function githubFetch(url, options = {}, token) {
-  const response = await fetch(url, {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Invalid GitHub API URL.");
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "api.github.com") {
+    throw new Error("Blocked request to untrusted host.");
+  }
+  const response = await fetch(parsed.href, {
     ...options,
+    redirect: "error",
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${token}`,
@@ -206,7 +280,7 @@ async function githubFetch(url, options = {}, token) {
   let data;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { message: text }; }
   if (!response.ok) {
-    const err = new Error(data.message || `GitHub returned ${response.status}`);
+    const err = new Error(sanitizeErrorMessage(data.message || `GitHub returned ${response.status}`));
     err.status = response.status;
     throw err;
   }
@@ -217,6 +291,10 @@ async function testConnection(settings) {
   if (!String(settings.token || "").trim()) return { ok: false, error: "Add a GitHub token first." };
   const target = repositoryParts(settings);
   if (!target) return { ok: false, error: "Enter a repository as owner/name, for example octocat/solutions." };
+  const rawBranch = String(settings.branch || "").trim();
+  if (rawBranch && INVALID_BRANCH.test(rawBranch)) {
+    return { ok: false, error: "Enter a valid Git branch name." };
+  }
   try {
     const repo = await githubFetch(
       `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`,
@@ -226,7 +304,10 @@ async function testConnection(settings) {
     if (repo.permissions && repo.permissions.push === false) {
       return { ok: false, error: `Connected to ${repo.full_name}, but this token lacks write (Contents: Read and write) access.` };
     }
-    const branch = String(settings.branch || "").trim() || repo.default_branch || "main";
+    const branch = rawBranch || repo.default_branch || "main";
+    if (INVALID_BRANCH.test(branch)) {
+      return { ok: false, error: "Repository default branch name is invalid." };
+    }
     try {
       await githubFetch(
         `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/branches/${encodeURIComponent(branch)}`,
@@ -235,7 +316,7 @@ async function testConnection(settings) {
       );
     } catch (error) {
       if (error.status === 404) {
-        if (repo.size === 0 && (!settings.branch || branch === (repo.default_branch || "main"))) {
+        if (repo.size === 0 && (!rawBranch || branch === (repo.default_branch || "main"))) {
           return { ok: true, branch, message: `Connected to ${repo.full_name} (${branch} — empty repo, will initialize on first sync).` };
         }
         return { ok: false, error: `Connected to ${repo.full_name}, but branch "${branch}" was not found.` };
@@ -250,7 +331,7 @@ async function testConnection(settings) {
     if (error.status === 401 || /bad credentials|unauthorized/i.test(error.message)) {
       return { ok: false, error: "GitHub rejected this token. Check that it is copied correctly and has not expired." };
     }
-    return { ok: false, error: error.message };
+    return { ok: false, error: sanitizeErrorMessage(error.message) };
   }
 }
 
@@ -261,26 +342,25 @@ async function pollAcceptedSubmissions() {
     const settings = await loadSettings();
     if (!settings.token || !repositoryParts(settings)) return;
     const list = await listRecentSubmissions();
-    const ids = list.map(item => String(item.id || "")).filter(Boolean);
+    const ids = list.map(item => String(item.id || "")).filter(id => VALID_SUBMISSION_ID.test(id));
     if (!settings.pollSeeded) {
       await chrome.storage.local.set({ pollSeeded: true, seedIds: ids });
       return;
     }
     const known = new Set([...(settings.syncedIds || []), ...(settings.seedIds || [])].map(String));
-    // Process oldest-to-newest so history, lastSync, and file content end with the latest solve
     for (const item of [...list].reverse()) {
       const id = String(item.id || "");
-      if (!id || known.has(id) || (settings.syncOnlyAccepted && !isAccepted(item))) continue;
+      if (!VALID_SUBMISSION_ID.test(id) || known.has(id) || (settings.syncOnlyAccepted && !isAccepted(item))) continue;
       try {
         const solution = await submissionToSolution(item);
         const result = await queuedSync(solution);
         if (result?.ok) known.add(id);
       } catch (error) {
-        console.warn("LeetSync poll item:", error.message);
+        console.warn("LeetSync poll item:", sanitizeErrorMessage(error.message));
       }
     }
   } catch (error) {
-    console.warn("LeetSync poll:", error.message);
+    console.warn("LeetSync poll:", sanitizeErrorMessage(error.message));
   } finally {
     pollInFlight = false;
   }
@@ -325,7 +405,7 @@ async function syncAllAccepted() {
       pages += 1;
       for (const item of list) {
         const id = String(item.id || "");
-        if (!id || seenInScan.has(id) || !isAccepted(item)) continue;
+        if (!VALID_SUBMISSION_ID.test(id) || seenInScan.has(id) || !isAccepted(item)) continue;
         seenInScan.add(id);
         if (known.has(id)) {
           skipped += 1;
@@ -337,7 +417,6 @@ async function syncAllAccepted() {
       offset += list.length;
     }
 
-    // Sync oldest-to-newest so newer solutions overwrite older ones and history stays chronological
     for (const item of toSync.reverse()) {
       const id = String(item.id || "");
       try {
@@ -353,7 +432,7 @@ async function syncAllAccepted() {
         }
       } catch (error) {
         failed += 1;
-        console.warn("LeetSync bulk sync:", error.message);
+        console.warn("LeetSync bulk sync:", sanitizeErrorMessage(error.message));
       }
     }
 
@@ -443,6 +522,9 @@ async function listSubmissionsPage(offset, limit) {
 }
 
 async function getSubmissionDetails(id) {
+  if (!VALID_SUBMISSION_ID.test(String(id))) {
+    throw new Error("Invalid submission ID.");
+  }
   const numericId = Number(id);
   const data = await leetcodeGraphql(`
     query submissionDetails($submissionId: Int!) {
@@ -454,7 +536,7 @@ async function getSubmissionDetails(id) {
         question { title titleSlug difficulty questionFrontendId }
       }
     }
-  `, { submissionId: Number.isFinite(numericId) ? numericId : 0 });
+  `, { submissionId: numericId });
   const detail = data?.submissionDetails;
   if (!detail?.code) throw new Error("LeetCode did not return the submitted code.");
   return {
@@ -507,6 +589,7 @@ async function leetcodeGraphql(query, variables) {
   const response = await fetch("https://leetcode.com/graphql/", {
     method: "POST",
     credentials: "include",
+    redirect: "error",
     headers: {
       "content-type": "application/json",
       ...(csrf?.value ? { "x-csrftoken": csrf.value } : {})
@@ -555,6 +638,9 @@ async function syncSolution(solution) {
   const token = settings.token.trim();
   const branch = settings.branch || "main";
   const path = makePath(settings.pathTemplate, solution);
+  if (RESERVED_PATHS.test(path)) {
+    return { ok: false, error: `Refused to write to protected path "${path}". Update your Solution path template.` };
+  }
   const base = `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}`;
   let existing;
   try {
@@ -573,8 +659,9 @@ async function syncSolution(solution) {
     return { ok: true, skipped: true, message: `Already up to date: ${path}`, path };
   }
 
+  const cleanTitle = String(solution.title || solution.slug || "solution").replace(/[\r\n\x00-\x1f\x7f]/g, " ").trim().slice(0, 120);
   const body = {
-    message: `${existing ? "Update" : "Add"} ${solution.num ? `${solution.num}. ` : ""}${solution.title || solution.slug}`,
+    message: `${existing ? "Update" : "Add"} ${solution.num ? `${solution.num}. ` : ""}${cleanTitle}`,
     content,
     branch
   };
@@ -662,7 +749,9 @@ function repositoryParts(settings) {
   }
   owner = owner.replace(/^@/, "").replace(/^\/+|\/+$/g, "");
   repo = repo.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
-  if (!owner || !repo || /\s/.test(owner) || /\s/.test(repo)) return null;
+  if (!VALID_OWNER.test(owner) || !VALID_REPO.test(repo) || repo === "." || repo === "..") {
+    return null;
+  }
   return { owner, repo };
 }
 
@@ -677,7 +766,7 @@ function makePath(template, solution) {
     lang: sanitizePathPart(solution.language || "text"),
     ext: sanitizePathPart(ext)
   };
-  let path = template || DEFAULTS.pathTemplate;
+  let path = String(template || DEFAULTS.pathTemplate).replace(/[\x00-\x1f\x7f]/g, "");
   if (!values.num) path = path.replace(/\{num\}[-_.\s]?/g, "");
   path = path.replace(/\{(num|slug|title|difficulty|lang|ext)\}/g, (_, key) => values[key]);
   path = path
@@ -695,7 +784,7 @@ function problemNumber(title = "") {
 
 function sanitizePathPart(value) {
   return String(value)
-    .replace(/[<>:"|?*\\/]/g, "-")
+    .replace(/[\x00-\x1f\x7f<>:"|?*\\/]/g, "-")
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^\.+/, "")

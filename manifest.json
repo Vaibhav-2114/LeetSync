@@ -1,10 +1,13 @@
 {
   "manifest_version": 3,
   "name": "LeetSync",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Automatically back up your accepted LeetCode solutions to GitHub.",
   "permissions": ["storage", "cookies", "alarms"],
   "host_permissions": ["https://leetcode.com/*", "https://api.github.com/*"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';"
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
