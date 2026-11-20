@@ -19,7 +19,7 @@ Submit a problem on LeetCode. When it is accepted, LeetSync writes a single file
 
 **Sync last accepted** in the popup can push the latest accept without opening a problem tab.
 
-**Sync all unsynced accepts** imports accepted LeetCode submissions that are not already recorded by LeetSync. It safely skips submissions that have already been synced; when LeetCode only exposes its fallback recent-accepts feed, the popup will say that it scanned recent submissions.
+**Sync all unsynced** imports accepted LeetCode submissions that are not already recorded by LeetSync. It safely skips submissions that have already been synced; when LeetCode only exposes its fallback recent-accepts feed, the popup will say that it scanned recent submissions.
 
 Use the **Test connection** button to check changed settings without saving them. Changing the repository, branch, or file path starts a fresh sync history for that destination, so the dashboard never mixes data from two locations.
 

@@ -16,26 +16,51 @@ const DEFAULTS = {
 };
 
 const OLD_PATH = "solutions/{slug}/{slug}.{ext}";
+const MAX_SYNCED_IDS = 10000;
+const MAX_STATS_DAYS = 3650;
+const MAX_ACTIVITY_DAYS = 90;
+const MAX_BULK_PAGES = 200;
+
 let syncLock = Promise.resolve();
 let bulkSyncLock = null;
+let pollInFlight = false;
+
+function freshDefaults() {
+  return {
+    ...DEFAULTS,
+    stats: { ...DEFAULTS.stats, days: [] },
+    syncHistory: [],
+    activityDays: {},
+    syncedIds: [],
+    seedIds: []
+  };
+}
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(null);
-  if (!current.pathTemplate || current.pathTemplate === OLD_PATH) current.pathTemplate = DEFAULTS.pathTemplate;
-  await chrome.storage.local.set({ ...DEFAULTS, ...current });
-  await startPolling();
+  if (!current.pathTemplate || current.pathTemplate === OLD_PATH) {
+    current.pathTemplate = DEFAULTS.pathTemplate;
+  }
+  await chrome.storage.local.set({ ...freshDefaults(), ...current });
+  await ensurePollingAlarm();
 });
 
-chrome.runtime.onStartup.addListener(startPolling);
-startPolling();
+chrome.runtime.onStartup.addListener(async () => {
+  await ensurePollingAlarm();
+  pollAcceptedSubmissions();
+});
 
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === "leetsync-poll") pollAcceptedSubmissions();
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
+      if (!message || typeof message !== "object") {
+        sendResponse({ ok: false, error: "Invalid message" });
+        return;
+      }
       if (message.type === "getSettings") {
         sendResponse(await loadSettings());
         return;
@@ -47,20 +72,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse(connection);
           return;
         }
+        const resolvedSettings = {
+          ...settings,
+          branch: connection.branch || settings.branch || "main"
+        };
         const previous = await loadSettings();
-        const destinationChanged = hasDestinationChanged(previous, settings);
-        await chrome.storage.local.set(settings);
-        if (destinationChanged) {
-          await chrome.storage.local.set({
-            stats: DEFAULTS.stats,
-            lastSync: null,
-            syncedIds: [],
-            syncHistory: [],
-            activityDays: {},
-            pollSeeded: false,
-            seedIds: []
-          });
-        }
+        const destinationChanged = hasDestinationChanged(previous, resolvedSettings);
+        const payload = destinationChanged
+          ? {
+              ...resolvedSettings,
+              stats: { ...DEFAULTS.stats, days: [] },
+              lastSync: null,
+              syncedIds: [],
+              syncHistory: [],
+              activityDays: {},
+              pollSeeded: false,
+              seedIds: []
+            }
+          : resolvedSettings;
+        await chrome.storage.local.set(payload);
+        await ensurePollingAlarm();
         sendResponse({ ok: true, message: connection.message, settings: await loadSettings() });
         pollAcceptedSubmissions();
         return;
@@ -89,7 +120,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       if (message.type === "resetSettings") {
         await chrome.storage.local.clear();
-        await chrome.storage.local.set(DEFAULTS);
+        await chrome.storage.local.set(freshDefaults());
         sendResponse({ ok: true, settings: await loadSettings() });
         return;
       }
@@ -102,9 +133,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
-async function startPolling() {
-  await chrome.alarms.create("leetsync-poll", { periodInMinutes: 1 });
-  pollAcceptedSubmissions();
+async function ensurePollingAlarm() {
+  const existing = await chrome.alarms.get("leetsync-poll");
+  if (!existing) {
+    await chrome.alarms.create("leetsync-poll", { periodInMinutes: 1 });
+  }
 }
 
 function queuedSync(solution) {
@@ -119,7 +152,10 @@ async function loadSettings() {
     stored.pathTemplate = DEFAULTS.pathTemplate;
     await chrome.storage.local.set({ pathTemplate: stored.pathTemplate });
   }
-  return { ...DEFAULTS, ...stored, stats: { ...DEFAULTS.stats, ...(stored.stats || {}) } };
+  const mergedStats = { ...DEFAULTS.stats, ...(stored.stats || {}) };
+  mergedStats.days = Array.isArray(mergedStats.days) ? mergedStats.days : [];
+  mergedStats.streak = calculateStreak(mergedStats.days);
+  return { ...freshDefaults(), ...stored, stats: mergedStats };
 }
 
 function normalizeSettings(input = {}) {
@@ -130,7 +166,8 @@ function normalizeSettings(input = {}) {
     merged.repo = target.repo;
   }
   merged.token = String(merged.token || "").trim();
-  merged.branch = String(merged.branch || "main").trim() || "main";
+  // Preserve explicit empty string so testConnection can detect repo.default_branch
+  merged.branch = input.branch === undefined ? String(merged.branch || "").trim() : String(input.branch || "").trim();
   let pathTemplate = String(merged.pathTemplate || DEFAULTS.pathTemplate).trim() || DEFAULTS.pathTemplate;
   if (pathTemplate === OLD_PATH) pathTemplate = DEFAULTS.pathTemplate;
   merged.syncOnlyAccepted = merged.syncOnlyAccepted !== false;
@@ -151,7 +188,7 @@ function hasDestinationChanged(previous, next) {
   return !oldTarget || !newTarget
     || oldTarget.owner.toLowerCase() !== newTarget.owner.toLowerCase()
     || oldTarget.repo.toLowerCase() !== newTarget.repo.toLowerCase()
-    || previous.branch !== next.branch
+    || (previous.branch || "main") !== (next.branch || "main")
     || previous.pathTemplate !== next.pathTemplate;
 }
 
@@ -168,7 +205,11 @@ async function githubFetch(url, options = {}, token) {
   const text = await response.text();
   let data;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { message: text }; }
-  if (!response.ok) throw new Error(data.message || `GitHub returned ${response.status}`);
+  if (!response.ok) {
+    const err = new Error(data.message || `GitHub returned ${response.status}`);
+    err.status = response.status;
+    throw err;
+  }
   return data;
 }
 
@@ -177,22 +218,36 @@ async function testConnection(settings) {
   const target = repositoryParts(settings);
   if (!target) return { ok: false, error: "Enter a repository as owner/name, for example octocat/solutions." };
   try {
-    const repo = await githubFetch(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`, {}, settings.token.trim());
-    const branch = settings.branch || repo.default_branch || "main";
+    const repo = await githubFetch(
+      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`,
+      {},
+      settings.token.trim()
+    );
+    if (repo.permissions && repo.permissions.push === false) {
+      return { ok: false, error: `Connected to ${repo.full_name}, but this token lacks write (Contents: Read and write) access.` };
+    }
+    const branch = String(settings.branch || "").trim() || repo.default_branch || "main";
     try {
-      await githubFetch(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/branches/${encodeURIComponent(branch)}`, {}, settings.token.trim());
+      await githubFetch(
+        `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/branches/${encodeURIComponent(branch)}`,
+        {},
+        settings.token.trim()
+      );
     } catch (error) {
-      if (/not found/i.test(error.message)) {
+      if (error.status === 404) {
+        if (repo.size === 0 && (!settings.branch || branch === (repo.default_branch || "main"))) {
+          return { ok: true, branch, message: `Connected to ${repo.full_name} (${branch} — empty repo, will initialize on first sync).` };
+        }
         return { ok: false, error: `Connected to ${repo.full_name}, but branch "${branch}" was not found.` };
       }
       throw error;
     }
-    return { ok: true, message: `Connected to ${repo.full_name} (${branch}).` };
+    return { ok: true, branch, message: `Connected to ${repo.full_name} (${branch}).` };
   } catch (error) {
-    if (/not found/i.test(error.message)) {
+    if (error.status === 404 || /not found/i.test(error.message)) {
       return { ok: false, error: "Repository not found, or this token does not have access to it." };
     }
-    if (/bad credentials|unauthorized/i.test(error.message)) {
+    if (error.status === 401 || /bad credentials|unauthorized/i.test(error.message)) {
       return { ok: false, error: "GitHub rejected this token. Check that it is copied correctly and has not expired." };
     }
     return { ok: false, error: error.message };
@@ -200,9 +255,11 @@ async function testConnection(settings) {
 }
 
 async function pollAcceptedSubmissions() {
-  const settings = await loadSettings();
-  if (!settings.token || !repositoryParts(settings)) return;
+  if (pollInFlight || bulkSyncLock) return;
+  pollInFlight = true;
   try {
+    const settings = await loadSettings();
+    if (!settings.token || !repositoryParts(settings)) return;
     const list = await listRecentSubmissions();
     const ids = list.map(item => String(item.id || "")).filter(Boolean);
     if (!settings.pollSeeded) {
@@ -210,19 +267,30 @@ async function pollAcceptedSubmissions() {
       return;
     }
     const known = new Set([...(settings.syncedIds || []), ...(settings.seedIds || [])].map(String));
-    for (const item of list) {
+    // Process oldest-to-newest so history, lastSync, and file content end with the latest solve
+    for (const item of [...list].reverse()) {
       const id = String(item.id || "");
       if (!id || known.has(id) || (settings.syncOnlyAccepted && !isAccepted(item))) continue;
-      const solution = await submissionToSolution(item);
-      await queuedSync(solution);
-      known.add(id);
+      try {
+        const solution = await submissionToSolution(item);
+        const result = await queuedSync(solution);
+        if (result?.ok) known.add(id);
+      } catch (error) {
+        console.warn("LeetSync poll item:", error.message);
+      }
     }
   } catch (error) {
     console.warn("LeetSync poll:", error.message);
+  } finally {
+    pollInFlight = false;
   }
 }
 
 async function syncLatestAccepted() {
+  const settings = await loadSettings();
+  if (!settings.token || !repositoryParts(settings)) {
+    throw new Error("Open LeetSync and connect a GitHub repository first.");
+  }
   const list = await listRecentSubmissions();
   const accepted = list.find(isAccepted);
   if (!accepted) throw new Error("No accepted submission found. Log in to LeetCode in Chrome and solve a problem first.");
@@ -233,45 +301,75 @@ async function syncAllAccepted() {
   if (bulkSyncLock) return bulkSyncLock;
   bulkSyncLock = (async () => {
     const settings = await loadSettings();
-    if (!settings.token || !repositoryParts(settings)) throw new Error("Open LeetSync and connect a GitHub repository first.");
+    if (!settings.token || !repositoryParts(settings)) {
+      throw new Error("Open LeetSync and connect a GitHub repository first.");
+    }
     const known = new Set((settings.syncedIds || []).map(String));
     let offset = 0;
+    let pages = 0;
     let scanned = 0;
     let synced = 0;
     let skipped = 0;
     let failed = 0;
     let usedFallback = false;
-    const pageSize = 50;
+    const pageSize = 20;
+    const toSync = [];
+    const seenInScan = new Set();
 
-    while (true) {
+    while (pages < MAX_BULK_PAGES) {
       const page = await listSubmissionsPage(offset, pageSize);
       const list = page.list;
       usedFallback ||= page.fallback;
       if (!list.length) break;
       scanned += list.length;
+      pages += 1;
       for (const item of list) {
         const id = String(item.id || "");
-        if (!id || !isAccepted(item)) continue;
-        if (known.has(id)) { skipped += 1; continue; }
-        try {
-          const result = await queuedSync(await submissionToSolution(item));
-          known.add(id);
-          if (result?.ok && !result.skipped) synced += 1;
-          else skipped += 1;
-        } catch (error) {
-          failed += 1;
-          console.warn("LeetSync bulk sync:", error.message);
+        if (!id || seenInScan.has(id) || !isAccepted(item)) continue;
+        seenInScan.add(id);
+        if (known.has(id)) {
+          skipped += 1;
+          continue;
         }
+        toSync.push(item);
       }
-      if (list.length < pageSize || page.fallback) break;
-      offset += pageSize;
+      if (!page.hasNext || page.fallback) break;
+      offset += list.length;
+    }
+
+    // Sync oldest-to-newest so newer solutions overwrite older ones and history stays chronological
+    for (const item of toSync.reverse()) {
+      const id = String(item.id || "");
+      try {
+        const result = await queuedSync(await submissionToSolution(item));
+        if (!result?.ok) {
+          failed += 1;
+        } else if (result.skipped) {
+          known.add(id);
+          skipped += 1;
+        } else {
+          known.add(id);
+          synced += 1;
+        }
+      } catch (error) {
+        failed += 1;
+        console.warn("LeetSync bulk sync:", error.message);
+      }
     }
 
     if (!scanned) throw new Error("No submissions found. Log in to LeetCode in Chrome and try again.");
     if (!synced && failed) throw new Error("Could not sync the accepted submissions. Check your GitHub connection and try again.");
     const scope = usedFallback ? " from the most recent submissions" : "";
     const failures = failed ? ` ${failed} could not be synced.` : "";
-    return { ok: true, message: synced ? `Synced ${synced} accepted solution${synced === 1 ? "" : "s"}${scope}.${failures}` : `All accepted submissions already synced${scope}.`, synced, skipped, failed };
+    return {
+      ok: true,
+      message: synced
+        ? `Synced ${synced} accepted solution${synced === 1 ? "" : "s"}${scope}.${failures}`
+        : `All accepted submissions already synced${scope}.`,
+      synced,
+      skipped,
+      failed
+    };
   })();
   try {
     return await bulkSyncLock;
@@ -284,7 +382,8 @@ async function submissionToSolution(item) {
   const id = String(item.id);
   const detail = await getSubmissionDetails(id);
   const slug = detail.slug || item.titleSlug || item.title_slug || "";
-  const question = slug ? await getQuestion(slug) : {};
+  const needsQuestion = slug && (!detail.title || !detail.difficulty || !detail.num);
+  const question = needsQuestion ? await getQuestion(slug) : {};
   return {
     id,
     code: detail.code,
@@ -294,7 +393,7 @@ async function submissionToSolution(item) {
     title: question.title || detail.title || item.title,
     difficulty: question.difficulty || detail.difficulty,
     num: question.num || detail.num || problemNumber(item.title),
-    solvedAt: item.timestamp
+    solvedAt: item.timestamp || detail.timestamp
   };
 }
 
@@ -308,14 +407,22 @@ async function listSubmissionsPage(offset, limit) {
     const data = await leetcodeGraphql(`
       query recentSubmissions($offset: Int!, $limit: Int!) {
         submissionList(offset: $offset, limit: $limit) {
+          hasNext
           submissions { id title titleSlug statusDisplay lang timestamp }
         }
       }
     `, { offset, limit });
     const list = data?.submissionList?.submissions;
-    if (Array.isArray(list)) return { list, fallback: false };
-  } catch {}
-  if (offset > 0) return { list: [], fallback: true };
+    if (Array.isArray(list)) {
+      const hasNext = typeof data?.submissionList?.hasNext === "boolean"
+        ? data.submissionList.hasNext
+        : list.length >= limit;
+      return { list, hasNext, fallback: false };
+    }
+  } catch (error) {
+    if (error.code === "NO_SESSION") throw error;
+  }
+  if (offset > 0) return { list: [], hasNext: false, fallback: true };
   const data = await leetcodeGraphql(`
     query globalData {
       userStatus { username isSignedIn }
@@ -332,7 +439,7 @@ async function listSubmissionsPage(offset, limit) {
   `, { username, limit });
   const list = ac?.recentAcSubmissionList;
   if (!Array.isArray(list)) throw new Error("Could not read LeetCode submissions. Stay logged in to leetcode.com in Chrome.");
-  return { list: list.map(item => ({ ...item, statusDisplay: "Accepted" })), fallback: true };
+  return { list: list.map(item => ({ ...item, statusDisplay: "Accepted" })), hasNext: false, fallback: true };
 }
 
 async function getSubmissionDetails(id) {
@@ -341,6 +448,7 @@ async function getSubmissionDetails(id) {
     query submissionDetails($submissionId: Int!) {
       submissionDetails(submissionId: $submissionId) {
         code
+        timestamp
         statusDisplay
         lang { name }
         question { title titleSlug difficulty questionFrontendId }
@@ -351,6 +459,7 @@ async function getSubmissionDetails(id) {
   if (!detail?.code) throw new Error("LeetCode did not return the submitted code.");
   return {
     code: detail.code,
+    timestamp: detail.timestamp,
     status: detail.statusDisplay,
     language: detail.lang?.name,
     title: detail.question?.title,
@@ -390,31 +499,46 @@ async function leetcodeGraphql(query, variables) {
     chrome.cookies.get({ url: "https://leetcode.com", name: "LEETCODE_SESSION" }),
     chrome.cookies.get({ url: "https://leetcode.com", name: "csrftoken" })
   ]);
-  if (!session?.value) throw new Error("Log in to leetcode.com in Chrome. LeetSync uses that session to read accepted code.");
+  if (!session?.value) {
+    const err = new Error("Log in to leetcode.com in Chrome. LeetSync uses that session to read accepted code.");
+    err.code = "NO_SESSION";
+    throw err;
+  }
   const response = await fetch("https://leetcode.com/graphql/", {
     method: "POST",
     credentials: "include",
     headers: {
       "content-type": "application/json",
-      "x-csrftoken": csrf?.value || "",
-      referer: "https://leetcode.com/"
+      ...(csrf?.value ? { "x-csrftoken": csrf.value } : {})
     },
     body: JSON.stringify({ query, variables })
   });
-  const data = await response.json();
-  if (!response.ok || data.errors) throw new Error(data.errors?.[0]?.message || "LeetCode GraphQL request failed.");
+  const text = await response.text();
+  let data;
+  try { data = text ? JSON.parse(text) : {}; } catch { data = null; }
+  if (!response.ok || !data || data.errors) {
+    throw new Error(data?.errors?.[0]?.message || `LeetCode GraphQL request failed (${response.status}).`);
+  }
   return data.data;
 }
 
 async function syncSolution(solution) {
+  if (!solution || typeof solution !== "object") {
+    return { ok: false, error: "Invalid submission payload." };
+  }
   const settings = await loadSettings();
   const target = repositoryParts(settings);
   if (!String(settings.token || "").trim() || !target) {
     return { ok: false, error: "Open LeetSync and connect a GitHub repository first." };
   }
-  if (!solution.num || !solution.difficulty) {
+  if (!solution.num || !solution.difficulty || solution.difficulty === "unknown") {
     const extra = solution.slug ? await getQuestion(solution.slug) : {};
-    solution = { ...extra, ...solution, num: solution.num || extra.num, difficulty: solution.difficulty || extra.difficulty };
+    solution = {
+      ...extra,
+      ...solution,
+      num: solution.num || extra.num,
+      difficulty: (solution.difficulty && solution.difficulty !== "unknown") ? solution.difficulty : extra.difficulty
+    };
   }
   const status = String(solution.status || "");
   if (settings.syncOnlyAccepted && !/^accepted$/i.test(status)) {
@@ -429,17 +553,22 @@ async function syncSolution(solution) {
   }
 
   const token = settings.token.trim();
+  const branch = settings.branch || "main";
   const path = makePath(settings.pathTemplate, solution);
   const base = `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}`;
   let existing;
   try {
-    existing = await githubFetch(`${base}?ref=${encodeURIComponent(settings.branch || "main")}`, {}, token);
+    existing = await githubFetch(`${base}?ref=${encodeURIComponent(branch)}`, {}, token);
   } catch (error) {
-    if (!/not found/i.test(error.message)) throw error;
+    if (error.status !== 404 && !/not found|empty/i.test(error.message)) throw error;
+  }
+
+  if (Array.isArray(existing)) {
+    return { ok: false, error: `Cannot save solution: "${path}" is a directory in your repository.` };
   }
 
   const content = bytesToBase64(new TextEncoder().encode(withTrailingNewline(solution.code)));
-  if (existing?.content && existing.content.replace(/\n/g, "") === content) {
+  if (existing?.content && existing.content.replace(/\s/g, "") === content) {
     await rememberSync(id, { ok: true, skipped: true, message: `Already up to date: ${path}`, path }, solution);
     return { ok: true, skipped: true, message: `Already up to date: ${path}`, path };
   }
@@ -447,7 +576,7 @@ async function syncSolution(solution) {
   const body = {
     message: `${existing ? "Update" : "Add"} ${solution.num ? `${solution.num}. ` : ""}${solution.title || solution.slug}`,
     content,
-    branch: settings.branch || "main"
+    branch
   };
   if (existing?.sha) body.sha = existing.sha;
   await githubFetch(base, {
@@ -463,8 +592,19 @@ async function syncSolution(solution) {
 }
 
 async function rememberSync(id, result, solution) {
-  const stored = await chrome.storage.local.get({ syncedIds: [], syncHistory: [], activityDays: {} });
-  const syncedIds = [...new Set([...(stored.syncedIds || []).map(String), id].filter(Boolean))].slice(-400);
+  const stored = await chrome.storage.local.get({
+    syncedIds: [],
+    syncHistory: [],
+    activityDays: {},
+    lastSync: null
+  });
+  const syncedIds = [...new Set([...(stored.syncedIds || []).map(String), id].filter(Boolean))].slice(-MAX_SYNCED_IDS);
+
+  if (result.skipped) {
+    await chrome.storage.local.set({ syncedIds });
+    return;
+  }
+
   const item = {
     id,
     title: solution.title || solution.slug || "Untitled problem",
@@ -473,18 +613,26 @@ async function rememberSync(id, result, solution) {
     path: result.path || "",
     at: Date.now()
   };
-  const syncHistory = [item, ...(stored.syncHistory || []).filter(entry => String(entry.id || "") !== id)].slice(0, 30);
+  const prevHistory = stored.syncHistory || [];
+  const syncHistory = [
+    item,
+    ...(id ? prevHistory.filter(entry => String(entry.id || "") !== id) : prevHistory)
+  ].slice(0, 30);
+
   const date = localDateKey(solutionDate(solution.solvedAt));
   const activityDays = { ...(stored.activityDays || {}) };
-  activityDays[date] = Math.min(99, Number(activityDays[date] || 0) + (result.skipped ? 0 : 1));
+  activityDays[date] = Math.min(99, Number(activityDays[date] || 0) + 1);
+  const cutoffMs = Date.now() - MAX_ACTIVITY_DAYS * 86400000;
   for (const key of Object.keys(activityDays)) {
-    if ((Date.now() - new Date(`${key}T00:00:00`).getTime()) / 86400000 > 90) delete activityDays[key];
+    const parsed = parseDateKeyUtc(key);
+    if (!Number.isFinite(parsed) || parsed < cutoffMs) delete activityDays[key];
   }
+
   await chrome.storage.local.set({
     syncedIds,
     syncHistory,
     activityDays,
-    lastSync: { ...result, title: solution.title, slug: solution.slug, at: Date.now() }
+    lastSync: { ...result, title: solution.title || solution.slug, slug: solution.slug, at: Date.now() }
   });
 }
 
@@ -496,22 +644,26 @@ function repositoryParts(settings) {
     try {
       const url = new URL(source.startsWith("http") ? source : `https://${source}`);
       const parts = url.pathname.split("/").filter(Boolean);
-      if (url.hostname.toLowerCase() === "github.com" && parts.length >= 2) {
+      if (/^(?:www\.)?github\.com$/i.test(url.hostname) && parts.length >= 2) {
         owner = parts[0];
         repo = parts[1];
+      } else {
+        return null;
       }
     } catch {
       return null;
     }
   } else if (!repo && owner.includes("/")) {
-    [owner, repo] = owner.split("/");
+    const parts = owner.split("/").filter(Boolean);
+    if (parts.length >= 2) [owner, repo] = parts;
   } else if (repo.includes("/")) {
     const parts = repo.split("/").filter(Boolean);
     if (parts.length >= 2) [owner, repo] = parts.slice(-2);
   }
   owner = owner.replace(/^@/, "").replace(/^\/+|\/+$/g, "");
   repo = repo.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
-  return owner && repo ? { owner, repo } : null;
+  if (!owner || !repo || /\s/.test(owner) || /\s/.test(repo)) return null;
+  return { owner, repo };
 }
 
 function makePath(template, solution) {
@@ -526,9 +678,14 @@ function makePath(template, solution) {
     ext: sanitizePathPart(ext)
   };
   let path = template || DEFAULTS.pathTemplate;
-  if (!values.num) path = path.replace(/\{num\}-?/g, "");
+  if (!values.num) path = path.replace(/\{num\}[-_.\s]?/g, "");
   path = path.replace(/\{(num|slug|title|difficulty|lang|ext)\}/g, (_, key) => values[key]);
-  path = path.replace(/\\/g, "/").split("/").filter(part => part && part !== "." && part !== "..").join("/");
+  path = path
+    .replace(/\\/g, "/")
+    .split("/")
+    .map(part => part.trim())
+    .filter(part => part && part !== "." && part !== "..")
+    .join("/");
   return path || `${values.num ? `${values.num}-` : ""}${values.slug}.${ext}`;
 }
 
@@ -538,21 +695,24 @@ function problemNumber(title = "") {
 
 function sanitizePathPart(value) {
   return String(value)
-    .replace(/[<>:"|?*\\]/g, "-")
+    .replace(/[<>:"|?*\\/]/g, "-")
     .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
     .replace(/^\.+/, "")
+    .replace(/^-+|-+$/g, "")
     .slice(0, 80) || "file";
 }
 
 function extensionFor(language = "") {
   const key = String(language).toLowerCase().replace(/\s+/g, "");
   return ({
-    python: "py", python3: "py", pythonml: "py", pythondata: "py",
+    python: "py", python3: "py", pythonml: "py", pythondata: "py", pandas: "py",
     javascript: "js", typescript: "ts", java: "java", cpp: "cpp", "c++": "cpp", c: "c",
     csharp: "cs", "c#": "cs", golang: "go", go: "go", rust: "rs", kotlin: "kt",
     swift: "swift", ruby: "rb", php: "php", scala: "scala", dart: "dart", sql: "sql",
-    mysql: "sql", mssql: "sql", oraclesql: "sql", postgresql: "sql", bash: "sh",
-    racket: "rkt", erlang: "erl", elixir: "ex", html: "html"
+    mysql: "sql", mssql: "sql", oraclesql: "sql", oracle: "sql", postgresql: "sql",
+    bash: "sh", shell: "sh", racket: "rkt", erlang: "erl", elixir: "ex", html: "html",
+    cangjie: "cj"
   })[key] || "txt";
 }
 
@@ -574,8 +734,8 @@ async function updateStats(solution, alreadyExists) {
     const difficulty = String(solution.difficulty || "").toLowerCase();
     if (["easy", "medium", "hard"].includes(difficulty)) stats[difficulty] += 1;
   }
-  const today = localDateKey(solutionDate(solution.solvedAt));
-  stats.days = [...new Set([...(stats.days || []), today])].sort().slice(-90);
+  const dayKey = localDateKey(solutionDate(solution.solvedAt));
+  stats.days = [...new Set([...(stats.days || []), dayKey])].sort().slice(-MAX_STATS_DAYS);
   stats.streak = calculateStreak(stats.days);
   await chrome.storage.local.set({ stats });
 }
@@ -591,6 +751,12 @@ function calculateStreak(days) {
     cursor.setDate(cursor.getDate() - 1);
   }
   return streak;
+}
+
+function parseDateKeyUtc(key) {
+  const match = String(key || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return NaN;
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
 }
 
 function localDateKey(date = new Date()) {

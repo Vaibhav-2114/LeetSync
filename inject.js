@@ -2,10 +2,23 @@
   if (window.top !== window || window.__leetsyncHooked) return;
   window.__leetsyncHooked = true;
 
+  const TRACKED_RE = /\/submit\/?(\?|$)|\/submissions\/detail\/\d+\/check/;
+
+  const isTrackedUrl = (url) => Boolean(url && TRACKED_RE.test(String(url)));
+
   const notify = (url, body) => {
-    if (!url || !body) return;
-    if (!/\/submit\/?(\?|$)|\/submissions\/detail\/\d+\/check/.test(String(url))) return;
-    window.postMessage({ source: "leetsync", url: String(url), body }, "*");
+    if (!body || !isTrackedUrl(url)) return;
+    window.postMessage(
+      { source: "leetsync", type: "network", url: String(url), body },
+      window.location.origin
+    );
+  };
+
+  const notifyNavigation = () => {
+    window.postMessage(
+      { source: "leetsync", type: "navigation", href: window.location.href },
+      window.location.origin
+    );
   };
 
   const originalFetch = window.fetch;
@@ -14,7 +27,9 @@
     try {
       const input = args[0];
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
-      notify(url, await response.clone().text());
+      if (isTrackedUrl(url)) {
+        notify(url, await response.clone().text());
+      }
     } catch {}
     return response;
   };
@@ -26,7 +41,28 @@
     return originalOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function patchedSend(...args) {
-    this.addEventListener("load", () => notify(this.__leetsyncUrl, this.responseText));
+    if (isTrackedUrl(this.__leetsyncUrl)) {
+      this.addEventListener("load", () => {
+        try {
+          if (!this.responseType || this.responseType === "text") {
+            notify(this.__leetsyncUrl, this.responseText);
+          }
+        } catch {}
+      });
+    }
     return originalSend.apply(this, args);
+  };
+
+  const originalPushState = history.pushState;
+  const originalReplaceState = history.replaceState;
+  history.pushState = function patchedPushState(...args) {
+    const result = originalPushState.apply(this, args);
+    notifyNavigation();
+    return result;
+  };
+  history.replaceState = function patchedReplaceState(...args) {
+    const result = originalReplaceState.apply(this, args);
+    notifyNavigation();
+    return result;
   };
 })();

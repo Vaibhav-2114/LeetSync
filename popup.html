@@ -14,68 +14,70 @@
         <span id="connectionStatus" class="status"><i></i>Connecting</span>
       </header>
       <div id="notice" class="notice" role="status" aria-live="polite"></div>
-      <main id="trackView" class="view" aria-label="Track">
-        <section class="card donut-card">
-          <div id="donut" class="donut"><div><b id="total">0</b><small>solved</small></div></div>
-          <div class="levels" aria-label="Solutions by difficulty">
-            <div><i class="easy"></i><span>Easy</span><b id="easy">0</b></div>
-            <div><i class="medium"></i><span>Medium</span><b id="medium">0</b></div>
-            <div><i class="hard"></i><span>Hard</span><b id="hard">0</b></div>
+      <main>
+        <section id="trackView" class="view" aria-label="Track">
+          <section class="card donut-card">
+            <div id="donut" class="donut"><div><b id="total">0</b><small>solved</small></div></div>
+            <div class="levels" aria-label="Solutions by difficulty">
+              <div><i class="easy"></i><span>Easy</span><b id="easy">0</b></div>
+              <div><i class="medium"></i><span>Medium</span><b id="medium">0</b></div>
+              <div><i class="hard"></i><span>Hard</span><b id="hard">0</b></div>
+            </div>
+          </section>
+          <section class="card last-card">
+            <i class="check" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4 10 4 4 8-9" /></svg></i>
+            <div><small id="lastWhen">No solutions synced yet</small><b id="lastTitle">Submit an accepted solution on LeetCode</b></div>
+          </section>
+          <section class="card goal-card">
+            <div class="row"><b>Daily goal</b><span><span id="solvedToday">0</span> of <span id="dailyGoalLabel">3</span> solved</span></div>
+            <div class="bar"><i id="goalBar"></i></div>
+            <small id="goalHint">Sync an accepted solve to get started.</small>
+          </section>
+          <section class="card repo-card">
+            <div><small>Saving to</small><div class="repo-line"><b id="repository">Connect a GitHub repository</b><small id="branchLabel"></small></div></div>
+            <button id="openRepo" class="text-link" type="button">View repo ↗</button>
+          </section>
+          <div class="action-row">
+            <button id="syncLatest" class="button primary" type="button">Sync last accepted</button>
+            <button id="syncAll" class="button" type="button">Sync all unsynced</button>
           </div>
         </section>
-        <section class="card last-card">
-          <i class="check" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4 10 4 4 8-9" /></svg></i>
-          <div><small id="lastWhen">No solutions synced yet</small><b id="lastTitle">Submit an accepted solution on LeetCode</b></div>
+        <section id="progressView" class="view hidden" aria-label="Progress">
+          <section class="card streak-card"><small>Current streak</small><b class="big"><span id="streak">0</span> <span id="streakUnit">days</span></b><small>Personal best: <span id="maxStreak">0</span> <span id="maxStreakUnit">days</span></small></section>
+          <section class="card">
+            <div class="row"><b>Daily goal</b><div class="stepper"><button id="decreaseGoal" type="button" aria-label="Decrease daily goal">−</button><b id="dailyGoal">3</b><button id="increaseGoal" type="button" aria-label="Increase daily goal">+</button></div></div>
+            <small>Choose a daily target from 1 to 20 solves.</small>
+          </section>
+          <section class="card activity-card">
+            <div class="row"><b>Activity · 28 days</b><small id="activityCount">0 solves</small></div>
+            <div id="timeline" class="timeline" aria-label="Last 28 days of activity"></div>
+            <small>Older accepts keep their original submission dates.</small>
+          </section>
+          <section class="history">
+            <div class="row"><b>Recent syncs</b><button id="syncAllProgress" class="text-link" type="button">Sync all</button></div>
+            <ul id="history"></ul>
+          </section>
         </section>
-        <section class="card goal-card">
-          <div class="row"><b>Daily goal</b><span><span id="solvedToday">0</span> of <span id="dailyGoalLabel">3</span> solved</span></div>
-          <div class="bar"><i id="goalBar"></i></div>
-          <small id="goalHint">Sync an accepted solve to get started.</small>
+        <section id="insightsView" class="view hidden" aria-label="Insights">
+          <section class="card insight-hero"><small>Practice pulse</small><h1 id="insightMessage">Your synced solutions will appear here.</h1></section>
+          <section class="card insight-stats"><div><small>Most practiced</small><b id="strongest">—</b></div><div><small>Could use more practice</small><b id="focus">—</b></div></section>
+          <section class="card insight-next"><small>Next step</small><b id="recommendation">Sync your first accepted solution.</b><p id="recommendationDetail">Insights use only data stored by LeetSync.</p></section>
         </section>
-        <section class="card repo-card">
-          <div><small>Saving to</small><b id="repository">Connect a GitHub repository</b><small id="branchLabel"></small></div>
-          <button id="openRepo" class="text-link" type="button">View repo ↗</button>
+        <section id="settingsView" class="view hidden" aria-label="Settings">
+          <section class="settings-heading"><button id="backSettings" class="text-link hidden" type="button">← Back</button><h1 id="settingsTitle">GitHub settings</h1><p id="settingsDescription">Connect the repository where LeetSync should save your solutions.</p></section>
+          <form id="settingsForm">
+            <label for="token">GitHub token</label>
+            <div class="token-row"><input id="token" type="password" autocomplete="off" placeholder="github_pat_…" required /><button id="toggleToken" type="button" aria-pressed="false" aria-label="Show token">Show</button></div>
+            <small class="hint">Token needs Contents: Read and write access.</small>
+            <label for="repositoryInput">Repository</label><input id="repositoryInput" placeholder="owner/repo" required />
+            <details id="advanced"><summary>Advanced settings</summary><label for="branch">Branch</label><input id="branch" placeholder="main" /><label for="pathTemplate">Solution path</label><input id="pathTemplate" placeholder="{num}-{slug}.{ext}" /><div id="templateChips" class="chips"></div><small id="pathPreview" class="hint"></small><label class="checkbox-row"><input id="syncOnlyAccepted" type="checkbox" />Only sync accepted submissions</label></details>
+            <button id="saveButton" class="button primary" type="submit">Save and connect</button>
+          </form>
+          <button id="test" class="button" type="button">Test connection</button><button id="resetSettings" class="text-link reset" type="button">Reset settings</button>
         </section>
-        <div class="action-row">
-          <button id="syncLatest" class="button primary" type="button">Sync last accepted</button>
-          <button id="syncAll" class="button" type="button">Sync all unsynced</button>
-        </div>
-      </main>
-      <main id="progressView" class="view hidden" aria-label="Progress">
-        <section class="card streak-card"><small>Current streak</small><b class="big"><span id="streak">0</span> days</b><small>Personal best: <span id="maxStreak">0</span> days</small></section>
-        <section class="card">
-          <div class="row"><b>Daily goal</b><div class="stepper"><button id="decreaseGoal" type="button" aria-label="Decrease daily goal">−</button><b id="dailyGoal">3</b><button id="increaseGoal" type="button" aria-label="Increase daily goal">+</button></div></div>
-          <small>Choose a daily target from 1 to 20 solves.</small>
-        </section>
-        <section class="card activity-card">
-          <div class="row"><b>Activity · 28 days</b><small id="activityCount">0 solves</small></div>
-          <div id="timeline" class="timeline" aria-label="Last 28 days of activity"></div>
-          <small>Older accepts keep their original submission dates.</small>
-        </section>
-        <section class="history">
-          <div class="row"><b>Recent syncs</b><button id="syncAllProgress" class="text-link" type="button">Sync all</button></div>
-          <ul id="history"></ul>
-        </section>
-      </main>
-      <main id="insightsView" class="view hidden" aria-label="Insights">
-        <section class="card insight-hero"><small>Practice pulse</small><h1 id="insightMessage">Your synced solutions will appear here.</h1></section>
-        <section class="card insight-stats"><div><small>Most practiced</small><b id="strongest">—</b></div><div><small>Could use more practice</small><b id="focus">—</b></div></section>
-        <section class="card insight-next"><small>Next step</small><b id="recommendation">Sync your first accepted solution.</b><p id="recommendationDetail">Insights use only data stored by LeetSync.</p></section>
-      </main>
-      <main id="settingsView" class="view hidden" aria-label="Settings">
-        <section class="settings-heading"><button id="backSettings" class="text-link hidden" type="button">← Back</button><h1 id="settingsTitle">GitHub settings</h1><p id="settingsDescription">Connect the repository where LeetSync should save your solutions.</p></section>
-        <form id="settingsForm">
-          <label for="token">GitHub token</label>
-          <div class="token-row"><input id="token" type="password" autocomplete="off" placeholder="github_pat_…" required /><button id="toggleToken" type="button">Show</button></div>
-          <small class="hint">Token needs Contents: Read and write access.</small>
-          <label for="repositoryInput">Repository</label><input id="repositoryInput" placeholder="owner/repo" required />
-          <details id="advanced"><summary>Advanced settings</summary><label for="branch">Branch</label><input id="branch" placeholder="main" /><label for="pathTemplate">Solution path</label><input id="pathTemplate" placeholder="{num}-{slug}.{ext}" /><div id="templateChips" class="chips"></div><small id="pathPreview" class="hint"></small><label class="checkbox-row"><input id="syncOnlyAccepted" type="checkbox" />Only sync accepted submissions</label></details>
-          <button id="saveButton" class="button primary" type="submit">Save and connect</button>
-        </form>
-        <button id="test" class="button" type="button">Test connection</button><button id="resetSettings" class="text-link reset" type="button">Reset settings</button>
       </main>
       <nav class="nav" aria-label="Main navigation">
-        <button data-view="trackView" class="active" type="button"><span aria-hidden="true">▦</span>Track</button><button data-view="progressView" type="button"><span aria-hidden="true">⌁</span>Progress</button><button data-view="insightsView" type="button"><span aria-hidden="true">✧</span>Insights</button><button data-view="settingsView" type="button"><span aria-hidden="true">⚙</span>Settings</button>
+        <button data-view="trackView" class="active" aria-current="page" type="button"><span aria-hidden="true">▦</span>Track</button><button data-view="progressView" type="button"><span aria-hidden="true">⌁</span>Progress</button><button data-view="insightsView" type="button"><span aria-hidden="true">✧</span>Insights</button><button data-view="settingsView" type="button"><span aria-hidden="true">⚙</span>Settings</button>
       </nav>
     </div>
     <dialog id="confirmReset"><p>Clear the saved GitHub connection and its local sync history?</p><div><button id="cancelReset" class="button" type="button">Cancel</button><button id="confirmResetButton" class="button danger" type="button">Clear data</button></div></dialog>

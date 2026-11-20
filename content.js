@@ -14,6 +14,7 @@
     .leetsync-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: #2ee59d; }
     #leetsync-widget.loading .leetsync-dot { background: #f5c14a; animation: leetsync-pulse 1s infinite; }
     #leetsync-widget.error .leetsync-dot { background: #ff5d73; }
+    #leetsync-widget.skipped .leetsync-dot { background: #9aa5ba; }
     @keyframes leetsync-pulse { 50% { opacity: .35; } }
     @media (prefers-reduced-motion: reduce) { #leetsync-widget.loading .leetsync-dot { animation: none; } }
   `;
@@ -22,29 +23,40 @@
   let pollTimer;
   let lastHandledId = "";
   let knownSubmissionId = "";
+  let lastHref = location.href;
   const pendingIds = new Set();
   const inFlight = new Set();
 
-  ready(() => {
-    document.documentElement.append(style, widget);
-    widget.addEventListener("click", () => { widget.hidden = true; });
-    window.addEventListener("message", event => {
-      if (event.source !== window || event.data?.source !== "leetsync") return;
-      inspectPayload(event.data.url, event.data.body);
-    });
-    watchNavigation();
-    document.addEventListener("click", onClick, true);
-    document.addEventListener("keydown", onKey, true);
-    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (message.type !== "syncLatest") return;
-      syncLatestAccepted().then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
-      return true;
-    });
-    getSubmissions().then(list => { knownSubmissionId = getId(list[0]); }).catch(() => {});
+  window.addEventListener("message", event => {
+    if (event.source !== window || event.origin !== window.location.origin || event.data?.source !== "leetsync") return;
+    if (event.data.type === "navigation") {
+      onNavigate();
+      return;
+    }
+    inspectPayload(event.data.url, event.data.body);
   });
 
-  function ready(fn) {
-    if (document.documentElement) fn();
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type !== "syncLatest") return;
+    syncLatestAccepted().then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  });
+
+  onBodyReady(() => {
+    (document.head || document.documentElement).append(style);
+    (document.body || document.documentElement).append(widget);
+    widget.addEventListener("click", () => { widget.hidden = true; });
+    document.addEventListener("click", onClick, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("popstate", onNavigate);
+    setInterval(onNavigate, 1500);
+    if (currentSlug()) {
+      getSubmissions().then(list => { knownSubmissionId = getId(list[0]); }).catch(() => {});
+    }
+  });
+
+  function onBodyReady(fn) {
+    if (document.body) fn();
     else document.addEventListener("DOMContentLoaded", fn, { once: true });
   }
 
@@ -66,7 +78,10 @@
   }
 
   function onKey(event) {
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") waitForNewSubmission();
+    if (!(event.ctrlKey || event.metaKey) || event.key !== "Enter") return;
+    const target = event.target;
+    if (target?.closest?.('input, textarea:not(.inputarea), [contenteditable="true"]')) return;
+    waitForNewSubmission();
   }
 
   function isSubmitControl(node) {
@@ -84,14 +99,15 @@
     pollTimer = setTimeout(() => pollForSubmission(knownSubmissionId), 900);
   }
 
-  function inspectPayload(url, text) {
+  function inspectPayload(url, bodyText) {
     const path = String(url || "");
-    if (!text) return;
+    if (!bodyText) return;
     let data;
-    try { data = JSON.parse(text); } catch { return; }
+    try { data = JSON.parse(bodyText); } catch { return; }
 
     const submitId = data?.submission_id || data?.submissionId;
     if (submitId && /\/submit\/?(\?|$)/.test(path)) {
+      clearTimeout(pollTimer);
       pendingIds.add(String(submitId));
       show("LeetCode is judging…", "loading", 0);
       finishSubmission(String(submitId));
@@ -100,14 +116,16 @@
 
     const checkId = data?.submission_id || path.match(/\/submissions\/detail\/(\d+)\/check/)?.[1];
     if (checkId && data?.state === "SUCCESS" && pendingIds.has(String(checkId))) {
+      clearTimeout(pollTimer);
       finishSubmission(String(checkId), data);
     }
   }
 
   async function pollForSubmission(baselineId) {
+    const startSlug = currentSlug();
     for (let attempt = 0; attempt < 20; attempt++) {
       await wait(attempt ? 1600 : 800);
-      if (inFlight.size) return;
+      if (inFlight.size || currentSlug() !== startSlug) return;
       try {
         const latest = (await getSubmissions())[0];
         const id = getId(latest);
@@ -124,7 +142,9 @@
         if (attempt === 19) show(error.message || "Could not read this submission", "error", 9000);
       }
     }
-    if (!inFlight.size) show("Timed out waiting for LeetCode. Use Sync last accepted in the extension.", "error", 10000);
+    if (!inFlight.size && currentSlug() === startSlug) {
+      show("Timed out waiting for LeetCode. Use Sync last accepted in the extension.", "error", 10000);
+    }
   }
 
   async function finishSubmission(id, seed = {}) {
@@ -135,23 +155,36 @@
     try {
       show("Fetching your solution…", "loading", 0);
       const judged = await waitForJudge(id, seed);
-      const status = statusOf(judged);
-      if (isPending(status)) throw new Error("LeetCode is still judging this submission.");
+      const judgedStatus = statusOf(judged);
+      if (isPending(judgedStatus)) throw new Error("LeetCode is still judging this submission.");
       const detail = await getSubmission(id);
-      const result = await chrome.runtime.sendMessage({
-        type: "syncSolution",
-        solution: {
-          id,
-          code: detail.code || judged.code,
-          language: languageOf(detail, judged),
-          status,
-          slug: currentSlug() || detail.slug,
-          title: detail.title || getTitle(),
-          difficulty: detail.difficulty || getDifficulty(),
-          num: detail.num || getQuestionNumber()
+      const status = statusOf(detail) || judgedStatus;
+      if (!status || isPending(status)) throw new Error("LeetCode is still judging this submission.");
+
+      let result;
+      try {
+        result = await chrome.runtime.sendMessage({
+          type: "syncSolution",
+          solution: {
+            id,
+            code: detail.code || judged.code,
+            language: languageOf(detail, judged),
+            status,
+            slug: detail.slug || currentSlug(),
+            title: detail.title || getTitle(),
+            difficulty: detail.difficulty || getDifficulty(),
+            num: detail.num || getQuestionNumber(),
+            solvedAt: detail.timestamp || judged.timestamp
+          }
+        });
+      } catch (err) {
+        if (/context invalidated/i.test(err?.message || "")) {
+          throw new Error("LeetSync was updated — reload this page to sync.");
         }
-      });
-      if (result?.ok) show(result.message || "Synced to GitHub", result.skipped ? "" : "", 7000);
+        throw err;
+      }
+
+      if (result?.ok) show(result.message || "Synced to GitHub", result.skipped ? "skipped" : "", 7000);
       else show(result?.error || "Could not sync to GitHub", "error", 9000);
       return result || { ok: false, error: "Could not sync to GitHub" };
     } catch (error) {
@@ -175,8 +208,8 @@
       return { ok: false, error: "No accepted submission found for this problem." };
     }
     const id = getId(accepted);
+    if (inFlight.has(id)) return { ok: false, error: "Sync already in progress for this submission." };
     lastHandledId = "";
-    inFlight.delete(id);
     return await finishSubmission(id, accepted) || { ok: false, error: "Could not sync." };
   }
 
@@ -187,7 +220,9 @@
         const response = await fetch(`/submissions/detail/${encodeURIComponent(id)}/check/`, { credentials: "include" });
         if (response.ok) {
           const data = await response.json();
-          if (data.state === "SUCCESS" || (data.status_msg && !isPending(data.status_msg))) return data;
+          if (data.state === "SUCCESS" || data.state === "FAILURE" || (data.status_msg && !isPending(data.status_msg))) {
+            return data;
+          }
         }
       } catch {}
       await wait(1200);
@@ -202,7 +237,7 @@
       const data = await graphql(`
         query questionSubmissions($titleSlug: String!) {
           questionSubmissionList(offset: 0, limit: 20, questionSlug: $titleSlug) {
-            submissions { id statusDisplay lang langName title titleSlug }
+            submissions { id statusDisplay lang langName title titleSlug timestamp }
           }
         }
       `, { titleSlug: slug });
@@ -213,7 +248,7 @@
       const data = await graphql(`
         query submissionList($offset: Int!, $limit: Int!, $slug: String) {
           submissionList(offset: $offset, limit: $limit, questionSlug: $slug) {
-            submissions { id statusDisplay lang title titleSlug }
+            submissions { id statusDisplay lang title titleSlug timestamp }
           }
         }
       `, { offset: 0, limit: 20, slug });
@@ -234,6 +269,7 @@
         query submissionDetails($submissionId: Int!) {
           submissionDetails(submissionId: $submissionId) {
             code
+            timestamp
             statusDisplay
             lang { name }
             question { title titleSlug difficulty questionFrontendId }
@@ -244,6 +280,7 @@
       if (detail) {
         return {
           code: detail.code,
+          timestamp: detail.timestamp,
           status: detail.statusDisplay,
           language: detail.lang?.name,
           title: detail.question?.title,
@@ -259,6 +296,7 @@
     const submission = data.submission || data;
     return {
       code: submission.code,
+      timestamp: submission.timestamp,
       status: submission.status_display || submission.statusDisplay,
       language: submission.lang || submission.language,
       title: submission.title,
@@ -277,8 +315,12 @@
       },
       body: JSON.stringify({ query, variables })
     });
-    const data = await response.json();
-    if (!response.ok || data.errors) throw new Error(data.errors?.[0]?.message || "LeetCode GraphQL request failed.");
+    const raw = await response.text();
+    let data;
+    try { data = raw ? JSON.parse(raw) : {}; } catch { data = null; }
+    if (!response.ok || !data || data.errors) {
+      throw new Error(data?.errors?.[0]?.message || `LeetCode GraphQL request failed (${response.status}).`);
+    }
     return data.data;
   }
 
@@ -321,20 +363,14 @@
     return "unknown";
   }
 
-  function watchNavigation() {
-    let last = location.href;
-    const check = () => {
-      if (location.href === last) return;
-      last = location.href;
-      knownSubmissionId = "";
+  function onNavigate() {
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    clearTimeout(pollTimer);
+    knownSubmissionId = "";
+    if (currentSlug()) {
       getSubmissions().then(list => { knownSubmissionId = getId(list[0]); }).catch(() => {});
-    };
-    window.addEventListener("popstate", check);
-    const push = history.pushState;
-    const replace = history.replaceState;
-    history.pushState = function (...args) { const result = push.apply(this, args); check(); return result; };
-    history.replaceState = function (...args) { const result = replace.apply(this, args); check(); return result; };
-    setInterval(check, 1500);
+    }
   }
 
   function wait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }

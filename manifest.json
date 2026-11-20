@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LeetSync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Automatically back up your accepted LeetCode solutions to GitHub.",
   "permissions": ["storage", "cookies", "alarms"],
   "host_permissions": ["https://leetcode.com/*", "https://api.github.com/*"],
@@ -21,24 +21,19 @@
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
-      "48": "icons/icon48.png"
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
     }
   },
   "content_scripts": [
     {
-      "matches": [
-        "https://leetcode.com/problems/*",
-        "https://leetcode.com/contest/*/problems/*"
-      ],
+      "matches": ["https://leetcode.com/*"],
       "js": ["inject.js"],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": [
-        "https://leetcode.com/problems/*",
-        "https://leetcode.com/contest/*/problems/*"
-      ],
+      "matches": ["https://leetcode.com/*"],
       "js": ["content.js"],
       "run_at": "document_start"
     }
