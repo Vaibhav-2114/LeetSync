@@ -9,78 +9,254 @@
   <body>
     <div class="app">
       <header class="header">
-        <div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8" /></svg></div>
-        <div class="brand">Leet<span>Sync</span><small>Track. Learn. Grow.</small></div>
+        <div class="brand-group">
+          <div class="logo" aria-hidden="true">
+            <svg viewBox="0 0 128 128">
+              <path d="M48 38 25 64l23 26" stroke="#f1f5f9" stroke-width="11" />
+              <path d="M64 88 95 40M73 40h22v22" stroke="#34d399" stroke-width="11" />
+              <circle cx="64" cy="88" r="6" fill="#34d399" stroke="none" />
+            </svg>
+          </div>
+          <div class="brand">Leet<span>Sync</span></div>
+        </div>
         <span id="connectionStatus" class="status"><i></i>Connecting</span>
       </header>
+
       <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
       <main>
         <section id="trackView" class="view" aria-label="Track">
           <section class="card donut-card">
-            <div id="donut" class="donut"><div><b id="total">0</b><small>solved</small></div></div>
+            <div id="donut" class="donut">
+              <div>
+                <b id="total">0</b>
+                <small>solved</small>
+              </div>
+            </div>
             <div class="levels" aria-label="Solutions by difficulty">
-              <div><i class="easy"></i><span>Easy</span><b id="easy">0</b></div>
-              <div><i class="medium"></i><span>Medium</span><b id="medium">0</b></div>
-              <div><i class="hard"></i><span>Hard</span><b id="hard">0</b></div>
+              <div class="level-row"><i class="easy"></i><span>Easy</span><b id="easy">0</b></div>
+              <div class="level-row"><i class="medium"></i><span>Medium</span><b id="medium">0</b></div>
+              <div class="level-row"><i class="hard"></i><span>Hard</span><b id="hard">0</b></div>
             </div>
           </section>
+
           <section class="card last-card">
-            <i class="check" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4 10 4 4 8-9" /></svg></i>
-            <div><small id="lastWhen">No solutions synced yet</small><b id="lastTitle">Submit an accepted solution on LeetCode</b></div>
+            <i class="check" aria-hidden="true">
+              <svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.5 3.5 7.5-8" /></svg>
+            </i>
+            <div class="last-body">
+              <small id="lastWhen">No solutions synced yet</small>
+              <b id="lastTitle">Submit an accepted solution on LeetCode</b>
+            </div>
           </section>
+
           <section class="card goal-card">
-            <div class="row"><b>Daily goal</b><span><span id="solvedToday">0</span> of <span id="dailyGoalLabel">3</span> solved</span></div>
+            <div class="row">
+              <b class="card-title">Daily goal</b>
+              <span class="meta-num"><span id="solvedToday">0</span> / <span id="dailyGoalLabel">3</span> solved</span>
+            </div>
             <div class="bar"><i id="goalBar"></i></div>
             <small id="goalHint">Sync an accepted solve to get started.</small>
           </section>
+
           <section class="card repo-card">
-            <div><small>Saving to</small><div class="repo-line"><b id="repository">Connect a GitHub repository</b><small id="branchLabel"></small></div></div>
-            <button id="openRepo" class="text-link" type="button">View repo ↗</button>
+            <div class="repo-meta">
+              <small>Destination</small>
+              <div class="repo-line">
+                <svg class="branch-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M5 3.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm0 0v9m6-6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm0 3c0 2.5-1.5 3-6 3" />
+                </svg>
+                <b id="repository">Connect a GitHub repository</b>
+                <span id="branchLabel" class="branch-pill"></span>
+              </div>
+            </div>
+            <button id="openRepo" class="text-link" type="button">
+              Open
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 11 11 5M6.5 5H11v4.5" /></svg>
+            </button>
           </section>
+
           <div class="action-row">
             <button id="syncLatest" class="button primary" type="button">Sync last accepted</button>
             <button id="syncAll" class="button" type="button">Sync all unsynced</button>
           </div>
         </section>
+
         <section id="progressView" class="view hidden" aria-label="Progress">
-          <section class="card streak-card"><small>Current streak</small><b class="big"><span id="streak">0</span> <span id="streakUnit">days</span></b><small>Personal best: <span id="maxStreak">0</span> <span id="maxStreakUnit">days</span></small></section>
-          <section class="card">
-            <div class="row"><b>Daily goal</b><div class="stepper"><button id="decreaseGoal" type="button" aria-label="Decrease daily goal">−</button><b id="dailyGoal">3</b><button id="increaseGoal" type="button" aria-label="Increase daily goal">+</button></div></div>
-            <small>Choose a daily target from 1 to 20 solves.</small>
+          <div class="stat-grid">
+            <section class="card stat-tile">
+              <small>Current streak</small>
+              <b class="big"><span id="streak">0</span> <span id="streakUnit" class="unit">days</span></b>
+            </section>
+            <section class="card stat-tile">
+              <small>Personal best</small>
+              <b class="big"><span id="maxStreak">0</span> <span id="maxStreakUnit" class="unit">days</span></b>
+            </section>
+          </div>
+
+          <section class="card goal-stepper-card">
+            <div class="row">
+              <div>
+                <b class="card-title">Daily goal</b>
+                <small class="sub-inline">Target from 1 to 20 solves</small>
+              </div>
+              <div class="stepper">
+                <button id="decreaseGoal" type="button" aria-label="Decrease daily goal">−</button>
+                <b id="dailyGoal">3</b>
+                <button id="increaseGoal" type="button" aria-label="Increase daily goal">+</button>
+              </div>
+            </div>
           </section>
+
           <section class="card activity-card">
-            <div class="row"><b>Activity · 28 days</b><small id="activityCount">0 solves</small></div>
+            <div class="row">
+              <b class="card-title">Activity · 28 days</b>
+              <small id="activityCount" class="meta-num">0 solves</small>
+            </div>
             <div id="timeline" class="timeline" aria-label="Last 28 days of activity"></div>
             <small>Older accepts keep their original submission dates.</small>
           </section>
+
           <section class="history">
-            <div class="row"><b>Recent syncs</b><button id="syncAllProgress" class="text-link" type="button">Sync all</button></div>
+            <div class="row history-head">
+              <b class="card-title">Recent syncs</b>
+              <button id="syncAllProgress" class="text-link" type="button">Sync all</button>
+            </div>
             <ul id="history"></ul>
           </section>
         </section>
+
         <section id="insightsView" class="view hidden" aria-label="Insights">
-          <section class="card insight-hero"><small>Practice pulse</small><h1 id="insightMessage">Your synced solutions will appear here.</h1></section>
-          <section class="card insight-stats"><div><small>Most practiced</small><b id="strongest">—</b></div><div><small>Could use more practice</small><b id="focus">—</b></div></section>
-          <section class="card insight-next"><small>Next step</small><b id="recommendation">Sync your first accepted solution.</b><p id="recommendationDetail">Insights use only data stored by LeetSync.</p></section>
+          <section class="card insight-hero">
+            <small class="eyebrow">Practice pulse</small>
+            <h1 id="insightMessage">Your synced solutions will appear here.</h1>
+            <div class="dist-bar" aria-hidden="true">
+              <i id="distEasy" class="easy"></i>
+              <i id="distMedium" class="medium"></i>
+              <i id="distHard" class="hard"></i>
+            </div>
+            <div class="dist-legend">
+              <span><i class="easy"></i>Easy <b id="insightEasy">0</b></span>
+              <span><i class="medium"></i>Medium <b id="insightMedium">0</b></span>
+              <span><i class="hard"></i>Hard <b id="insightHard">0</b></span>
+            </div>
+          </section>
+
+          <div class="stat-grid">
+            <section class="card insight-tile">
+              <small>Most practiced</small>
+              <b id="strongest">—</b>
+            </section>
+            <section class="card insight-tile">
+              <small>Needs focus</small>
+              <b id="focus">—</b>
+            </section>
+          </div>
+
+          <section class="card insight-next">
+            <small class="eyebrow">Next step</small>
+            <b id="recommendation">Sync your first accepted solution.</b>
+            <p id="recommendationDetail">Insights are computed locally from your LeetSync history.</p>
+          </section>
         </section>
+
         <section id="settingsView" class="view hidden" aria-label="Settings">
-          <section class="settings-heading"><button id="backSettings" class="text-link hidden" type="button">← Back</button><h1 id="settingsTitle">GitHub settings</h1><p id="settingsDescription">Connect the repository where LeetSync should save your solutions.</p></section>
+          <section class="settings-heading">
+            <button id="backSettings" class="text-link back-btn hidden" type="button">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" /></svg>
+              Back
+            </button>
+            <h1 id="settingsTitle">GitHub settings</h1>
+            <p id="settingsDescription">Connect the repository where LeetSync saves your solutions.</p>
+          </section>
+
           <form id="settingsForm">
-            <label for="token">GitHub token</label>
-            <div class="token-row"><input id="token" type="password" autocomplete="off" placeholder="github_pat_…" required /><button id="toggleToken" type="button" aria-pressed="false" aria-label="Show token">Show</button></div>
-            <small class="hint">Token needs Contents: Read and write access.</small>
-            <label for="repositoryInput">Repository</label><input id="repositoryInput" placeholder="owner/repo" required />
-            <details id="advanced"><summary>Advanced settings</summary><label for="branch">Branch</label><input id="branch" placeholder="main" /><label for="pathTemplate">Solution path</label><input id="pathTemplate" placeholder="{num}-{slug}.{ext}" /><div id="templateChips" class="chips"></div><small id="pathPreview" class="hint"></small><label class="checkbox-row"><input id="syncOnlyAccepted" type="checkbox" />Only sync accepted submissions</label></details>
+            <div class="field">
+              <label for="token">GitHub token</label>
+              <div class="token-row">
+                <input id="token" type="password" autocomplete="off" placeholder="github_pat_…" required />
+                <button id="toggleToken" type="button" aria-pressed="false" aria-label="Show token">Show</button>
+              </div>
+              <small class="hint">Requires Contents: Read and write permission.</small>
+            </div>
+
+            <div class="field">
+              <label for="repositoryInput">Repository</label>
+              <input id="repositoryInput" placeholder="owner/repo" required />
+            </div>
+
+            <details id="advanced">
+              <summary>Advanced settings</summary>
+              <div class="advanced-body">
+                <div class="field">
+                  <label for="branch">Branch</label>
+                  <input id="branch" placeholder="main" />
+                </div>
+                <div class="field">
+                  <label for="pathTemplate">Solution path</label>
+                  <input id="pathTemplate" placeholder="{num}-{slug}.{ext}" />
+                  <div id="templateChips" class="chips"></div>
+                  <small id="pathPreview" class="hint"></small>
+                </div>
+                <label class="checkbox-row">
+                  <input id="syncOnlyAccepted" type="checkbox" />
+                  Only sync accepted submissions
+                </label>
+              </div>
+            </details>
+
             <button id="saveButton" class="button primary" type="submit">Save and connect</button>
           </form>
-          <button id="test" class="button" type="button">Test connection</button><button id="resetSettings" class="text-link reset" type="button">Reset settings</button>
+
+          <div class="settings-actions">
+            <button id="test" class="button" type="button">Test connection</button>
+            <button id="resetSettings" class="button ghost-danger" type="button">Reset data</button>
+          </div>
         </section>
       </main>
+
       <nav class="nav" aria-label="Main navigation">
-        <button data-view="trackView" class="active" aria-current="page" type="button"><span aria-hidden="true">▦</span>Track</button><button data-view="progressView" type="button"><span aria-hidden="true">⌁</span>Progress</button><button data-view="insightsView" type="button"><span aria-hidden="true">✧</span>Insights</button><button data-view="settingsView" type="button"><span aria-hidden="true">⚙</span>Settings</button>
+        <button data-view="trackView" class="active" aria-current="page" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <rect x="3" y="3" width="6" height="6" rx="1.5" />
+            <rect x="11" y="3" width="6" height="6" rx="1.5" />
+            <rect x="3" y="11" width="6" height="6" rx="1.5" />
+            <rect x="11" y="11" width="6" height="6" rx="1.5" />
+          </svg>
+          <span>Track</span>
+        </button>
+        <button data-view="progressView" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M3 13.5 7.5 9l3.5 3.5L17 6.5" />
+            <path d="M13 6.5h4v4" />
+          </svg>
+          <span>Progress</span>
+        </button>
+        <button data-view="insightsView" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M4.5 16v-5M10 16V4.5M15.5 16v-8" />
+          </svg>
+          <span>Insights</span>
+        </button>
+        <button data-view="settingsView" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="10" cy="10" r="2.75" />
+            <path d="M10 3v1.8M10 15.2V17M3 10h1.8M15.2 10H17M5.05 5.05l1.27 1.27M13.68 13.68l1.27 1.27M14.95 5.05l-1.27 1.27M6.32 13.68l-1.27 1.27" />
+          </svg>
+          <span>Settings</span>
+        </button>
       </nav>
     </div>
-    <dialog id="confirmReset"><p>Clear the saved GitHub connection and its local sync history?</p><div><button id="cancelReset" class="button" type="button">Cancel</button><button id="confirmResetButton" class="button danger" type="button">Clear data</button></div></dialog>
+
+    <dialog id="confirmReset">
+      <h2>Reset local data?</h2>
+      <p>This clears your saved GitHub connection and local sync history. Files already pushed to GitHub are untouched.</p>
+      <div class="dialog-actions">
+        <button id="cancelReset" class="button" type="button">Cancel</button>
+        <button id="confirmResetButton" class="button danger" type="button">Clear data</button>
+      </div>
+    </dialog>
+
     <script src="popup.js"></script>
   </body>
 </html>

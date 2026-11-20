@@ -1,6 +1,15 @@
 const $ = (id) => document.getElementById(id);
-const popupHeight = 480;
-document.documentElement.style.setProperty("--popup-height", `${popupHeight}px`);
+function fitPopupHeight() {
+  const dpr = window.devicePixelRatio || 1;
+  // On Windows fractional DPI (125%, 150%, 175%), Chrome clamps popup height to 600 physical px.
+  // Keeping height <= floor(584 / dpr) prevents Chrome from ever showing an outer scrollbar.
+  const isFractionalDpi = dpr > 1 && dpr < 2;
+  const target = isFractionalDpi
+    ? Math.min(470, Math.max(360, Math.floor(584 / dpr)))
+    : 510;
+  document.documentElement.style.setProperty("--popup-height", `${target}px`);
+}
+fitPopupHeight();
 let settings = {};
 let noticeTimer;
 const templateTokens = [
@@ -117,7 +126,7 @@ function showView(id) {
 function render() {
   const connected = isConnected();
   $("connectionStatus").innerHTML =
-    `<i></i>${connected ? "Synced" : "Setup needed"}`;
+    `<i></i>${connected ? "Synced" : "Setup"}`;
   $("connectionStatus").classList.toggle("offline", !connected);
   showView(connected ? "trackView" : "settingsView");
   renderStats();
@@ -144,14 +153,24 @@ function renderStats() {
   if (diffSum > 0) {
     const easyPct = (easyCount / diffSum) * 100;
     const mediumPct = (mediumCount / diffSum) * 100;
+    const hardPct = (hardCount / diffSum) * 100;
     $("donut").style.setProperty("--portion", `${easyPct}%`);
     $("donut").style.setProperty("--portion2", `${easyPct + mediumPct}%`);
     $("donut").style.setProperty("--portion3", "100%");
+    $("distEasy").style.width = `${easyPct}%`;
+    $("distMedium").style.width = `${mediumPct}%`;
+    $("distHard").style.width = `${hardPct}%`;
   } else {
     $("donut").style.setProperty("--portion", "0%");
     $("donut").style.setProperty("--portion2", "0%");
     $("donut").style.setProperty("--portion3", "0%");
+    $("distEasy").style.width = "0%";
+    $("distMedium").style.width = "0%";
+    $("distHard").style.width = "0%";
   }
+  $("insightEasy").textContent = easyCount;
+  $("insightMedium").textContent = mediumCount;
+  $("insightHard").textContent = hardCount;
 
   const last = settings.lastSync;
   $("lastWhen").textContent = last?.at
@@ -179,7 +198,7 @@ function renderStats() {
   $("goalBar").style.width = `${Math.min(100, (count / goal) * 100)}%`;
   $("goalHint").textContent =
     count >= goal
-      ? "Daily goal reached. Great work!"
+      ? "Daily goal reached."
       : count
         ? `${goal - count} more today to reach your goal.`
         : "Sync an accepted solve to get started.";
@@ -230,7 +249,7 @@ function renderHistory(entries) {
       time = document.createElement("time");
     dot.className = "check";
     dot.setAttribute("aria-hidden", "true");
-    dot.innerHTML = '<svg viewBox="0 0 20 20"><path d="m4 10 4 4 8-9" /></svg>';
+    dot.innerHTML = '<svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.5 3.5 7.5-8" /></svg>';
     title.textContent = entry.title || entry.slug || "Solution";
     meta.textContent =
       [entry.difficulty, entry.path].filter(Boolean).join(" · ") || "LeetCode";
@@ -250,18 +269,20 @@ function renderInsights(stats, todayCount) {
   const hasSolved = ranked[0][1] > 0;
   $("insightMessage").textContent = todayCount
     ? `You synced ${todayCount} accepted solution${todayCount === 1 ? "" : "s"} today.`
-    : "Your synced solutions will appear here.";
+    : hasSolved
+      ? `${stats.total || 0} accepted solutions backed up to GitHub.`
+      : "Your synced solutions will appear here.";
   $("strongest").textContent = hasSolved
-    ? `${capitalize(ranked[0][0])} · ${ranked[0][1]} solved`
-    : "Solve a problem to find your strongest area";
+    ? `${capitalize(ranked[0][0])} · ${ranked[0][1]}`
+    : "No data yet";
   $("focus").textContent = hasSolved
-    ? `${capitalize(ranked[2][0])} · ${ranked[2][1]} solved`
-    : "Start with an Easy problem";
+    ? `${capitalize(ranked[2][0])} · ${ranked[2][1]}`
+    : "Start with Easy";
   $("recommendation").textContent = stats.streak
     ? `Keep your ${stats.streak}-day streak going.`
     : "Sync your first accepted solution.";
   $("recommendationDetail").textContent =
-    "Insights use only data stored by LeetSync.";
+    "Insights are computed locally from your LeetSync history.";
 }
 
 function fillSettings() {
@@ -277,7 +298,7 @@ function fillSettings() {
     : "Connect GitHub";
   $("settingsDescription").textContent = connected
     ? "Update where your accepted solutions are saved."
-    : "Connect the repository where LeetSync should save your solutions.";
+    : "Connect the repository where LeetSync saves your solutions.";
   $("saveButton").textContent = connected
     ? "Save changes"
     : "Save and connect";
